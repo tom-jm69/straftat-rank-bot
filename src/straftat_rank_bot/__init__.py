@@ -14,7 +14,6 @@ import asyncio
 import logging
 import os
 import secrets
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import TypedDict, cast
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -112,16 +111,19 @@ async def resolve_steam_id(profile: str) -> steam.ID | None:
 
 
 async def fetch_summary(steam_id: steam.ID) -> str | None:
-    """The profile's summary ("About me") from the public XML profile; None if the profile is private."""
-    async with aiohttp.ClientSession() as http:
-        async with http.get(
-            f"https://steamcommunity.com/profiles/{steam_id.id64}/?xml=1"
-        ) as r:
-            r.raise_for_status()
-            profile = ET.fromstring(await r.text())
-    if profile.findtext("privacyState") != "public":
+    """The profile's summary ("About me"), or None if Steam won't show it (private profile).
+
+    Asked over the logged-in Steam connection: steamcommunity.com's XML profile
+    rate-limits (429) after a few requests.
+    """
+    try:
+        # steam.py only exposes this for friends, but the CM request works for anyone public
+        info = await steam_client._state.fetch_friend_profile_info(  # pyright: ignore[reportPrivateUsage]
+            steam_id.id64
+        )
+    except steam.WSException:
         return None
-    return profile.findtext("summary") or ""
+    return info.summary
 
 
 async def fetch_ranks(steam_ids: list[int]) -> dict[int, tuple[int, int]]:
@@ -416,7 +418,7 @@ class CheckView(discord.ui.View):
         if code not in summary:
             return await interaction.followup.send(
                 f"Your Steam profile summary doesn't contain `{code}` yet. "
-                "Steam can take a minute to update, try again shortly.",
+                "Steam can take a minute to update, try again shortly. Your profile must be public.",
                 ephemeral=True,
             )
 
