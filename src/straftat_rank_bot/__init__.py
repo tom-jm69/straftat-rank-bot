@@ -4,7 +4,7 @@ Flow: an admin runs /verification to post a panel. A member clicks "Verify rank"
 proves which Steam account is theirs, either
 - via Discord OAuth: they authorize the app, land on a dead http://localhost/?code=…
   page and paste that URL back; the bot reads the Steam account linked in Discord, or
-- fallback: they put a one-time code into their Steam profile name and click "Check".
+- fallback: they put a one-time code into their Steam profile summary and click "Check".
 The bot then reads their entry on the game's Steam leaderboard (via a logged-in
 Steam account) and assigns the matching tier role. Verified links are saved in
 SQLite (links.db) and every member's tier role is refreshed hourly.
@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import secrets
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import TypedDict, cast
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -84,7 +85,7 @@ pending: dict[int, tuple[steam.ID, str]] = (
 class Config(TypedDict):
     leaderboard: str
     tiers: list[tuple[int, int]]  # (rank limit, role id), best rank first
-    client_secret: str | None  # None -> only the Steam name code flow
+    client_secret: str | None  # None -> only the Steam summary code flow
 
 
 config: Config  # set in run()
@@ -99,6 +100,19 @@ async def resolve_steam_id(profile: str) -> steam.ID | None:
     if not profile.startswith("http"):
         profile = f"https://steamcommunity.com/id/{profile}"
     return await steam.ID.from_url(profile)
+
+
+async def fetch_summary(steam_id: steam.ID) -> str | None:
+    """The profile's summary ("About me") from the public XML profile; None if the profile is private."""
+    async with aiohttp.ClientSession() as http:
+        async with http.get(
+            f"https://steamcommunity.com/profiles/{steam_id.id64}/?xml=1"
+        ) as r:
+            r.raise_for_status()
+            profile = ET.fromstring(await r.text())
+    if profile.findtext("privacyState") != "public":
+        return None
+    return profile.findtext("summary") or ""
 
 
 async def fetch_ranks(steam_ids: list[int]) -> dict[int, tuple[int, int]]:
@@ -281,7 +295,7 @@ class PasteModal(discord.ui.Modal, title="Paste the localhost link"):
         if steam_id is None:
             return await interaction.followup.send(
                 "No verified Steam account is linked to your Discord (Settings → Connections). "
-                "Link one and try again, or use **Steam name code instead**.",
+                "Link one and try again, or use **Steam profile code instead**.",
                 view=FallbackView(),
                 ephemeral=True,
             )
@@ -293,7 +307,7 @@ class FallbackView(discord.ui.View):
         super().__init__(timeout=900)
 
     @discord.ui.button(
-        label="Steam name code instead", style=discord.ButtonStyle.secondary
+        label="Steam profile code instead", style=discord.ButtonStyle.secondary
     )
     async def fallback(
         self, interaction: discord.Interaction, _: discord.ui.Button["FallbackView"]
@@ -343,10 +357,16 @@ class CheckView(discord.ui.View):
             )
         steam_id, code = pending[interaction.user.id]
 
-        user = await steam_client.fetch_user(steam_id.id64)
-        if code not in user.name:
+        summary = await fetch_summary(steam_id)
+        if summary is None:
             return await interaction.followup.send(
-                f"Your Steam name is `{user.name}`, it doesn't contain `{code}` yet. "
+                "Your Steam profile isn't public, so the bot can't read the summary. "
+                "Set it to public (Edit Profile → Privacy Settings → My profile: Public) and click **Check** again.",
+                ephemeral=True,
+            )
+        if code not in summary:
+            return await interaction.followup.send(
+                f"Your Steam profile summary doesn't contain `{code}` yet. "
                 "Steam can take a minute to update, try again shortly.",
                 ephemeral=True,
             )
@@ -355,8 +375,8 @@ class CheckView(discord.ui.View):
         await grant_rank(
             interaction,
             steam_id,
-            f"`{user.name}`",
-            " You can change your Steam name back now.",
+            f"Steam account `{steam_id.id64}`",
+            " You can remove the code from your summary now.",
         )
 
 
@@ -375,7 +395,7 @@ class ProfileModal(discord.ui.Modal, title="Verify your STRAFTAT rank"):
         code = f"STR-{secrets.token_hex(3).upper()}"
         pending[interaction.user.id] = (steam_id, code)
         await interaction.followup.send(
-            f"Add **`{code}`** to your Steam profile name (Edit Profile → Profile Name), save, "
+            f"Add **`{code}`** to your Steam profile summary (Edit Profile → About → Summary), save, "
             "then click **Check**. This proves the account is yours.",
             view=CheckView(),
             ephemeral=True,
@@ -403,7 +423,7 @@ class PanelView(discord.ui.View):
             "**1.** Click **Authorize** and allow access. Your browser then opens a `localhost` page that "
             "fails to load, that's expected.\n"
             "**2.** Copy the whole URL from the address bar, click **Paste link** and paste it.\n\n"
-            "No Steam account linked in Discord? Use **Steam name code instead**.",
+            "No Steam account linked in Discord? Use **Steam profile code instead**.",
             view=OAuthView(),
             ephemeral=True,
         )

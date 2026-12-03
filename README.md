@@ -13,8 +13,8 @@ The bot logs into a Steam account with [steam.py](https://github.com/Gobot1234/s
    - **Discord OAuth** (if `DISCORD_CLIENT_SECRET` is set): they click **Authorize**, land on a
      `http://localhost/?code=…` page that fails to load, and paste that URL via **Paste link**. The bot reads
      the Steam account they linked in Discord (Settings → Connections). No web server needed.
-   - **Fallback, Steam name code**: they enter their Steam profile, put a one-time code in their
-     Steam profile name and click **Check**.
+   - **Fallback, Steam profile code**: they enter their Steam profile, put a one-time code in their
+     Steam profile summary (profile must be public) and click **Check**.
 3. The bot looks up their leaderboard rank and gives them the matching role from `RANK_ROLES`,
    removing any other tier role.
 4. Verified links are saved in SQLite, `links.db` (gitignored, path via `DATABASE`). Every hour the bot re-reads all linked
