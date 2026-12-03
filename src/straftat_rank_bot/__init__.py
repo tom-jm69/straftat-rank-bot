@@ -31,7 +31,7 @@ STRAFTAT_APP_ID = 2386720
 
 
 DEFAULT_TIERS = (
-    "10:Top 10,50:R 50,100:R 100,250:R 250,500:R 500,1000:R 1k,5000:R 5k,"
+    "1:👑 Champion,5:Top 5,10:Top 10,50:R 50,100:R 100,250:R 250,500:R 500,1000:R 1k,5000:R 5k,"
     "10000:R 10K,25000:R 25K,50000:R 50K,100000:R 100K,500000:R 500K,*:500K >"
 )
 
@@ -529,7 +529,7 @@ async def verification(interaction: discord.Interaction) -> None:
     guild = interaction.guild
     await interaction.response.defer(ephemeral=True, thinking=True)
     lines = [
-        f"{'Everyone else' if limit == EVERYONE_ELSE else f'Top **{limit:,}**'}"
+        f"{'Everyone else' if limit == EVERYONE_ELSE else '**#1**' if limit == 1 else f'Top **{limit:,}**'}"
         f" → {(await role_named(guild, name)).mention}"
         for limit, name in config["tiers"]
     ]

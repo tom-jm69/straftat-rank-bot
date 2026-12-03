@@ -13,7 +13,10 @@ assert tier_for(11, tiers) == "R 100"
 assert tier_for(1000, tiers) == "R 1k"
 assert tier_for(1001, tiers) is None
 default = parse_tiers(DEFAULT_TIERS)
-assert len(default) == 13 and default[0] == (10, "Top 10")
+assert len(default) == 15 and default[0] == (1, "👑 Champion")
+assert tier_for(1, default) == "👑 Champion"
+assert tier_for(2, default) == "Top 5" and tier_for(5, default) == "Top 5"
+assert tier_for(6, default) == "Top 10"
 assert tier_for(500_000, default) == "R 500K"
 assert tier_for(500_001, default) == "500K >"  # past 500k: catch-all role
 assert tier_for(102_939, default) == "R 500K"
