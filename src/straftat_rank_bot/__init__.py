@@ -112,7 +112,15 @@ async def grant_rank(
     )
     await db.commit()
 
-    result = (await fetch_ranks([steam_id.id64])).get(steam_id.id64)
+    try:
+        result = (await fetch_ranks([steam_id.id64])).get(steam_id.id64)
+    except steam.WSException:
+        log.exception("leaderboard lookup failed for %s", steam_id.id64)
+        return await interaction.followup.send(
+            "Linked your account, but the Steam leaderboard can't be read right now. "
+            "Your role is set automatically at the next hourly refresh.",
+            ephemeral=True,
+        )
     if result is None:
         await apply_roles(interaction.user, None)
         return await interaction.followup.send(
@@ -163,6 +171,8 @@ async def refresh_ranks() -> None:
 async def before_refresh() -> None:
     await bot.wait_until_ready()
     await steam_client.wait_until_ready()
+    # leaderboard lookups failed with InvalidParameter while not in-game; appear as playing STRAFTAT
+    await steam_client.change_presence(app=steam_client.get_app(STRAFTAT_APP_ID))
 
 
 async def steam_id_from_oauth(code: str) -> tuple[int, steam.ID | None]:
