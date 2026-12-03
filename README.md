@@ -20,6 +20,9 @@ The bot logs into a Steam account with [steam.py](https://github.com/Gobot1234/s
 4. Verified links are saved in SQLite, `links.db` (gitignored, path via `DATABASE`). Every hour the bot re-reads all linked
    players' ranks and updates their tier roles; members who left the server are dropped.
 
+Moderators (Manage Roles) can run `/unlink member:` or `/unlink steam_id:` to remove a verified link
+and the member's rank role, e.g. when a Steam account is disputed.
+
 ## Setup
 
 ```sh

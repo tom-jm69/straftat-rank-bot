@@ -464,6 +464,60 @@ async def verification(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("Panel posted.", ephemeral=True)
 
 
+@tree.command(description="Remove a verified Steam link and the member's rank role")
+@app_commands.describe(
+    member="The Discord member to unlink",
+    steam_id="Or: the SteamID64 to unlink, whoever holds it",
+)
+@app_commands.default_permissions(manage_roles=True)
+@app_commands.guild_only()
+async def unlink(
+    interaction: discord.Interaction,
+    member: discord.Member | None = None,
+    steam_id: str | None = None,
+) -> None:
+    if (member is None) == (steam_id is None):
+        await interaction.response.send_message(
+            "Give either a member or a Steam ID.", ephemeral=True
+        )
+        return
+    if member is not None:
+        rows = await db.execute_fetchall(
+            "SELECT user_id, steam_id FROM links WHERE user_id = ?", (member.id,)
+        )
+    elif steam_id is not None and steam_id.strip().isdigit():
+        rows = await db.execute_fetchall(
+            "SELECT user_id, steam_id FROM links WHERE steam_id = ?",
+            (int(steam_id.strip()),),
+        )
+    else:
+        rows = []
+    if not rows:
+        await interaction.response.send_message(
+            "No verified link found.", ephemeral=True
+        )
+        return
+    user_id, linked_steam_id = next(iter(rows))
+    await db.execute("DELETE FROM links WHERE user_id = ?", (user_id,))
+    await db.commit()
+
+    assert interaction.guild is not None  # guild_only
+    holder = interaction.guild.get_member(user_id)
+    if holder is None:
+        try:
+            holder = await interaction.guild.fetch_member(user_id)
+        except discord.NotFound:  # already left the server, nothing to remove
+            pass
+    if holder is not None:
+        await apply_roles(holder, None)
+    await interaction.response.send_message(
+        f"Unlinked <@{user_id}> from Steam account `{linked_steam_id}`"
+        + (" and removed their rank role." if holder else "."),
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
 async def setup_hook() -> None:
     bot.add_view(PanelView())
     refresh_ranks.start()
