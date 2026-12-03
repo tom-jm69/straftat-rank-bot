@@ -17,7 +17,8 @@ import secrets
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from collections.abc import Coroutine
+from typing import Any, Literal, TypedDict, cast
 
 import aiohttp
 import aiosqlite
@@ -242,12 +243,15 @@ async def apply_roles(
 async def on_member_join(member: discord.Member) -> None:
     if not config["unverified_role"] or member.bot:
         return
-    linked = await db.execute_fetchall(
-        "SELECT 1 FROM links WHERE guild_id = ? AND user_id = ?",
-        (member.guild.id, member.id),
-    )
-    if not linked:  # linked members get their tier role back at the next refresh
-        await apply_roles(member, None, verified=False)
+    try:
+        linked = await db.execute_fetchall(
+            "SELECT 1 FROM links WHERE guild_id = ? AND user_id = ?",
+            (member.guild.id, member.id),
+        )
+        if not linked:  # linked members get their tier role back at the next refresh
+            await apply_roles(member, None, verified=False)
+    except Exception:
+        log.exception("could not tag new member %s as unverified", member.id)
 
 
 COLORS = {
@@ -263,6 +267,61 @@ def card(
 ) -> discord.Embed:
     """All bot replies share this look: colored by outcome, short title, optional body."""
     return discord.Embed(title=title, description=text, color=COLORS[kind])
+
+
+STEAM_TIMEOUT = 30  # seconds; steam.py waits forever for a Steam reply otherwise
+
+
+async def report_error(interaction: discord.Interaction, error: BaseException) -> None:
+    """Last resort for any failed interaction: log it and tell the user, instead of
+    leaving them on "thinking…" or "This interaction failed"."""
+    log.error("interaction failed", exc_info=error)
+    embed = card(
+        "error",
+        "Something went wrong",
+        "Please try again in a minute. If it keeps happening, tell a moderator.",
+    )
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+    except discord.HTTPException:  # interaction token expired: nobody left to tell
+        pass
+
+
+class View(discord.ui.View):
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item[Any],
+    ) -> None:
+        await report_error(interaction, error)
+
+
+class Modal(discord.ui.Modal):
+    async def on_error(
+        self, interaction: discord.Interaction, error: Exception
+    ) -> None:
+        await report_error(interaction, error)
+
+
+@tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction, error: app_commands.AppCommandError
+) -> None:
+    await report_error(interaction, error)
+
+
+_background: set[asyncio.Task[None]] = set()
+
+
+def spawn(coro: Coroutine[Any, Any, None]) -> None:
+    """Run work that may outlive an interaction; keep a reference so it isn't collected."""
+    task = asyncio.create_task(coro)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
 
 
 async def init_db(conn: aiosqlite.Connection) -> None:
@@ -325,8 +384,9 @@ async def grant_rank(
         return
 
     try:
-        result = (await fetch_ranks([steam_id.id64])).get(steam_id.id64)
-    except steam.WSException:
+        ranks = await asyncio.wait_for(fetch_ranks([steam_id.id64]), STEAM_TIMEOUT)
+        result = ranks.get(steam_id.id64)
+    except Exception:  # link is saved; the hourly refresh retries
         log.exception("leaderboard lookup failed for %s", steam_id.id64)
         return await interaction.followup.send(
             embed=card(
@@ -337,8 +397,20 @@ async def grant_rank(
             ),
             ephemeral=True,
         )
+    try:
+        role = await apply_roles(interaction.user, result[0] if result else None)
+    except discord.HTTPException:
+        log.exception("could not set roles for %s", interaction.user.id)
+        return await interaction.followup.send(
+            embed=card(
+                "warn",
+                "Linked, but no role",
+                "Your account is linked, but I couldn't change your roles. "
+                "A moderator needs to move my role above the rank roles.",
+            ),
+            ephemeral=True,
+        )
     if result is None:
-        await apply_roles(interaction.user, None)
         return await interaction.followup.send(
             embed=card(
                 "warn",
@@ -349,7 +421,6 @@ async def grant_rank(
             ephemeral=True,
         )
     rank, score = result
-    role = await apply_roles(interaction.user, rank)
     embed = card("ok", "✅ Verified", f"{who} is now linked to your Discord account.")
     embed.add_field(name="Rank", value=f"**#{rank:,}**")
     embed.add_field(name="Score", value=f"{score:,}")
@@ -362,26 +433,34 @@ async def grant_rank(
 
 @tasks.loop(hours=1)
 async def refresh_ranks() -> None:
-    links = await db.execute_fetchall("SELECT user_id, steam_id, guild_id FROM links")
+    # discord.ext.tasks stops the loop for good on an unhandled exception
     try:
-        ranks = await fetch_ranks([steam_id for _, steam_id, _ in links])
-    except Exception:
-        return log.exception(
-            "rank refresh: leaderboard fetch failed, retrying next hour"
+        links = await db.execute_fetchall(
+            "SELECT user_id, steam_id, guild_id FROM links"
         )
+        ranks = await asyncio.wait_for(
+            fetch_ranks(list({steam_id for _, steam_id, _ in links})),
+            STEAM_TIMEOUT * 10,
+        )
+    except Exception:
+        return log.exception("rank refresh failed, retrying next hour")
     for user_id, steam_id, guild_id in links:
         guild = bot.get_guild(guild_id)
         if guild is None:
             continue
         try:
-            member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+            member = guild.get_member(user_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(user_id)
+                except discord.NotFound:  # left the server
+                    await db.execute(
+                        "DELETE FROM links WHERE guild_id = ? AND user_id = ?",
+                        (guild_id, user_id),
+                    )
+                    await db.commit()
+                    continue
             await apply_roles(member, ranks.get(steam_id, (None,))[0])
-        except discord.NotFound:  # left the server
-            await db.execute(
-                "DELETE FROM links WHERE guild_id = ? AND user_id = ?",
-                (guild_id, user_id),
-            )
-            await db.commit()
         except Exception:
             log.exception("rank refresh failed for %s", user_id)
 
@@ -396,15 +475,17 @@ async def before_refresh() -> None:
     try:
         await app.add_free_licenses()
         log.info("added STRAFTAT to the Steam account's library")
-    except (
-        steam.WSException,
-        ValueError,
-    ):  # raised when nothing new was granted, e.g. already owned
+    except (steam.WSException, ValueError):  # nothing new granted, e.g. already owned
         pass
-    await steam_client.change_presence(app=app)
+    except Exception:
+        log.exception("could not add STRAFTAT to the Steam library")
+    try:
+        await steam_client.change_presence(app=app)
+    except Exception:
+        log.exception("could not set Steam presence")
 
 
-class CheckView(discord.ui.View):
+class CheckView(View):
     def __init__(self) -> None:
         super().__init__(timeout=900)
 
@@ -424,7 +505,7 @@ class CheckView(discord.ui.View):
             )
         steam_id, code = pending[interaction.user.id]
 
-        summary = await fetch_summary(steam_id)
+        summary = await asyncio.wait_for(fetch_summary(steam_id), STEAM_TIMEOUT)
         if summary is None:
             return await interaction.followup.send(
                 embed=card(
@@ -447,7 +528,7 @@ class CheckView(discord.ui.View):
                 ephemeral=True,
             )
 
-        del pending[interaction.user.id]
+        pending.pop(interaction.user.id, None)  # a double click may have removed it
         await grant_rank(
             interaction,
             steam_id,
@@ -456,7 +537,7 @@ class CheckView(discord.ui.View):
         )
 
 
-class ProfileModal(discord.ui.Modal, title="Verify your STRAFTAT rank"):
+class ProfileModal(Modal, title="Verify your STRAFTAT rank"):
     profile = discord.ui.TextInput(
         label="Steam profile link or Steam ID",
         placeholder="steamcommunity.com/id/yourname or 7656119…",
@@ -465,7 +546,9 @@ class ProfileModal(discord.ui.Modal, title="Verify your STRAFTAT rank"):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
-        steam_id = await resolve_steam_id(self.profile.value)
+        steam_id = await asyncio.wait_for(
+            resolve_steam_id(self.profile.value), STEAM_TIMEOUT
+        )
         if steam_id is None or not is_user_id(steam_id):
             return await interaction.followup.send(
                 embed=card(
@@ -502,7 +585,7 @@ async def start_verification(interaction: discord.Interaction) -> None:
     await interaction.response.send_modal(ProfileModal())
 
 
-class ReplaceView(discord.ui.View):
+class ReplaceView(View):
     """Asked when a member who is already verified clicks "Verify rank" again."""
 
     def __init__(self) -> None:
@@ -524,7 +607,7 @@ class ReplaceView(discord.ui.View):
         )
 
 
-class PanelView(discord.ui.View):
+class PanelView(View):
     """Persistent: the button keeps working after a restart thanks to the fixed custom_id."""
 
     def __init__(self) -> None:
@@ -587,29 +670,42 @@ async def verification(interaction: discord.Interaction) -> None:
     embed.set_footer(text="Click Verify rank to start")
     await interaction.channel.send(embed=embed, view=PanelView())
 
-    # members who were here before the bot never got the "Not verified" role on join
-    tagged = 0
     if config["unverified_role"]:
+        # can take longer than the interaction lives in big servers
+        spawn(tag_unverified(guild, config["unverified_role"]))
+    await interaction.followup.send(
+        embed=card(
+            "ok",
+            "Panel posted",
+            (
+                "Members without a verified account get the unverified role in the background."
+                if config["unverified_role"]
+                else None
+            ),
+        ),
+        ephemeral=True,
+    )
+
+
+async def tag_unverified(guild: discord.Guild, role_name: str) -> None:
+    """Members who were here before the bot never got the "Not verified" role on join."""
+    tagged = 0
+    try:
         linked = {
             user_id
             for (user_id,) in await db.execute_fetchall(
                 "SELECT user_id FROM links WHERE guild_id = ?", (guild.id,)
             )
         }
-        unverified = await role_named(guild, config["unverified_role"])
+        unverified = await role_named(guild, role_name)
         for member in guild.members:
             if member.bot or member.id in linked or unverified in member.roles:
                 continue
             await member.add_roles(unverified, reason="STRAFTAT: not verified yet")
             tagged += 1
-    await interaction.followup.send(
-        embed=card(
-            "ok",
-            "Panel posted",
-            f"Gave {tagged} member(s) the unverified role.",
-        ),
-        ephemeral=True,
-    )
+    except Exception:
+        log.exception("tagging unverified members in %s stopped", guild.id)
+    log.info("tagged %d unverified member(s) in %s", tagged, guild.id)
 
 
 @tree.command(description="Remove a verified Steam link and the member's rank role")
@@ -629,6 +725,7 @@ async def unlink(
             embed=card("error", "Give either a member or a Steam ID"), ephemeral=True
         )
         return
+    await interaction.response.defer(ephemeral=True, thinking=True)
     assert interaction.guild is not None  # guild_only
     guild_id = interaction.guild.id
     if member is not None:
@@ -644,7 +741,7 @@ async def unlink(
     else:
         rows = []
     if not rows:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             embed=card("error", "No verified link found"), ephemeral=True
         )
         return
@@ -658,16 +755,22 @@ async def unlink(
     if holder is None:
         try:
             holder = await interaction.guild.fetch_member(user_id)
-        except discord.NotFound:  # already left the server, nothing to remove
+        except discord.HTTPException:  # left the server (or unknown): no roles to reset
             pass
+    roles_note = "."
     if holder is not None:
-        await apply_roles(holder, None, verified=False)
-    await interaction.response.send_message(
+        try:
+            await apply_roles(holder, None, verified=False)
+            roles_note = " and lost their rank role."
+        except discord.HTTPException:
+            log.exception("could not reset roles of %s", user_id)
+            roles_note = ", but I couldn't change their roles (check my role position)."
+    await interaction.followup.send(
         embed=card(
             "ok",
             "Unlinked",
             f"<@{user_id}> is no longer linked to Steam account `{linked_steam_id}`"
-            + (" and lost their rank role." if holder else "."),
+            + roles_note,
         ),
         ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none(),
@@ -677,8 +780,11 @@ async def unlink(
 async def setup_hook() -> None:
     bot.add_view(PanelView())
     refresh_ranks.start()
-    await sync_commands()
-    await sync_avatar()
+    for step in (sync_commands, sync_avatar):  # retried at the next start
+        try:
+            await step()
+        except Exception:
+            log.exception("%s failed", step.__name__)
 
 
 async def unchanged(key: str, data: bytes) -> tuple[bool, str]:
@@ -725,7 +831,14 @@ async def sync_avatar() -> None:
 bot.setup_hook = setup_hook
 
 
+REQUIRED_ENV = ("DISCORD_TOKEN", "STEAM_USERNAME", "STEAM_PASSWORD")
+
+
 async def run() -> None:
+    if missing := [name for name in REQUIRED_ENV if not os.environ.get(name)]:
+        sys.exit(
+            f"missing required setting(s): {', '.join(missing)} (see .env.example)"
+        )
     global config
     config = Config(
         leaderboard=os.environ.get("LEADERBOARD", "TestLeaderboard"),
