@@ -15,6 +15,7 @@ import logging
 import os
 import secrets
 from pathlib import Path
+from typing import TypedDict, cast
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import aiohttp
@@ -23,6 +24,7 @@ import discord
 import steam
 from discord import app_commands
 from discord.ext import tasks
+from steam.user import IndividualID
 
 STRAFTAT_APP_ID = 2386720
 DISCORD_API = "https://discord.com/api/v10"
@@ -53,7 +55,15 @@ tree = app_commands.CommandTree(bot)
 pending: dict[int, tuple[steam.ID, str]] = (
     {}
 )  # discord user id -> (steam id, code); lost on restart, user just starts over
-config = {}
+
+
+class Config(TypedDict):
+    leaderboard: str
+    tiers: list[tuple[int, int]]  # (rank limit, role id), best rank first
+    client_secret: str | None  # None -> only the Steam name code flow
+
+
+config: Config  # set in run()
 db: aiosqlite.Connection  # opened in run()
 log = logging.getLogger("straftat-rank-bot")
 
@@ -72,13 +82,18 @@ async def fetch_ranks(steam_ids: list[int]) -> dict[int, tuple[int, int]]:
     leaderboard = await steam_client.get_app(STRAFTAT_APP_ID).fetch_leaderboard(
         config["leaderboard"]
     )
-    ranks = {}
+    ranks: dict[int, tuple[int, int]] = {}
     for i in range(
         0, len(steam_ids), 100
     ):  # Steam returns at most 100 users per request
-        chunk = [steam.ID(id64) for id64 in steam_ids[i : i + 100]]
+        chunk = cast(
+            list[IndividualID], [steam.ID(id64) for id64 in steam_ids[i : i + 100]]
+        )
         # limit: steam.py otherwise repeats the request once per 100 leaderboard entries
-        async for entry in leaderboard.entries(
+        # steam.py types entries() as a coroutine, but it is an async generator
+        async for (
+            entry
+        ) in leaderboard.entries(  # pyright: ignore[reportGeneralTypeIssues]
             type=steam.LeaderboardDataRequest.Users, users=chunk, limit=len(chunk)
         ):
             ranks[entry.id64] = (entry.global_rank, entry.score)
@@ -105,6 +120,7 @@ async def apply_roles(member: discord.Member, rank: int | None) -> discord.Role 
 async def grant_rank(
     interaction: discord.Interaction, steam_id: steam.ID, who: str, note: str = ""
 ) -> None:
+    assert isinstance(interaction.user, discord.Member)  # panels only exist in servers
     # ownership is proven at this point, so remember the link even if they're unranked: the refresh picks them up later
     await db.execute(
         "INSERT OR REPLACE INTO links (user_id, steam_id, guild_id) VALUES (?, ?, ?)",
@@ -177,7 +193,10 @@ async def before_refresh() -> None:
     try:
         await app.add_free_licenses()
         log.info("added STRAFTAT to the Steam account's library")
-    except (steam.WSException, ValueError):  # raised when nothing new was granted, e.g. already owned
+    except (
+        steam.WSException,
+        ValueError,
+    ):  # raised when nothing new was granted, e.g. already owned
         pass
     await steam_client.change_presence(app=app)
 
@@ -192,7 +211,9 @@ async def steam_id_from_oauth(code: str) -> tuple[int, steam.ID | None]:
                 "code": code,
                 "redirect_uri": REDIRECT_URI,
             },
-            auth=aiohttp.BasicAuth(str(bot.application_id), config["client_secret"]),
+            auth=aiohttp.BasicAuth(
+                str(bot.application_id), config["client_secret"] or ""
+            ),
         ) as r:
             r.raise_for_status()
             headers = {"Authorization": f"Bearer {(await r.json())['access_token']}"}
@@ -251,7 +272,7 @@ class FallbackView(discord.ui.View):
         label="Steam name code instead", style=discord.ButtonStyle.secondary
     )
     async def fallback(
-        self, interaction: discord.Interaction, _: discord.ui.Button
+        self, interaction: discord.Interaction, _: discord.ui.Button["FallbackView"]
     ) -> None:
         await interaction.response.send_modal(ProfileModal())
 
@@ -277,7 +298,7 @@ class OAuthView(FallbackView):
 
     @discord.ui.button(label="2. Paste link", style=discord.ButtonStyle.primary, row=0)
     async def paste(
-        self, interaction: discord.Interaction, _: discord.ui.Button
+        self, interaction: discord.Interaction, _: discord.ui.Button["OAuthView"]
     ) -> None:
         await interaction.response.send_modal(PasteModal())
 
@@ -288,7 +309,7 @@ class CheckView(discord.ui.View):
 
     @discord.ui.button(label="Check", style=discord.ButtonStyle.success)
     async def check(
-        self, interaction: discord.Interaction, _: discord.ui.Button
+        self, interaction: discord.Interaction, _: discord.ui.Button["CheckView"]
     ) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         if interaction.user.id not in pending:
@@ -349,10 +370,11 @@ class PanelView(discord.ui.View):
         custom_id="straftat:verify",
     )
     async def verify(
-        self, interaction: discord.Interaction, _: discord.ui.Button
+        self, interaction: discord.Interaction, _: discord.ui.Button["PanelView"]
     ) -> None:
         if not config["client_secret"]:
-            return await interaction.response.send_modal(ProfileModal())
+            await interaction.response.send_modal(ProfileModal())
+            return
         await interaction.response.send_message(
             "**1.** Click **Authorize** and allow access. Your browser then opens a `localhost` page that "
             "fails to load, that's expected.\n"
@@ -376,6 +398,11 @@ async def verification(interaction: discord.Interaction) -> None:
         description="Click the button to verify your rank and get your role.\n\n"
         + "\n".join(lines),
     )
+    if not isinstance(interaction.channel, discord.abc.Messageable):
+        await interaction.response.send_message(
+            "Can't post in this kind of channel, use a text channel.", ephemeral=True
+        )
+        return
     await interaction.channel.send(embed=embed, view=PanelView())
     await interaction.response.send_message("Panel posted.", ephemeral=True)
 
@@ -384,6 +411,7 @@ async def setup_hook() -> None:
     bot.add_view(PanelView())
     refresh_ranks.start()
     await tree.sync()
+    assert bot.user is not None  # setup_hook runs after login
     if bot.user.avatar is None:  # only once: Discord rate-limits avatar changes
         await bot.user.edit(
             avatar=(Path(__file__).parents[2] / "avatar.png").read_bytes()
@@ -394,11 +422,15 @@ bot.setup_hook = setup_hook
 
 
 async def run() -> None:
-    config["leaderboard"] = os.environ.get("LEADERBOARD", "CompScore1v1")
-    config["tiers"] = parse_tiers(os.environ["RANK_ROLES"])
-    config["client_secret"] = os.environ.get(
-        "DISCORD_CLIENT_SECRET"
-    )  # unset -> only the Steam name code flow
+    global config
+    config = Config(
+        leaderboard=os.environ.get("LEADERBOARD", "CompScore1v1"),
+        tiers=parse_tiers(os.environ["RANK_ROLES"]),
+        client_secret=os.environ.get("DISCORD_CLIENT_SECRET") or None,
+    )
+    # no shared secret -> steam.py asks for the Steam Guard code on stdin
+    secret = os.environ.get("STEAM_SHARED_SECRET")
+    shared_secret = {"shared_secret": secret} if secret else {}
     discord.utils.setup_logging()
     global db
     async with (
@@ -412,11 +444,10 @@ async def run() -> None:
         await db.commit()
         await asyncio.gather(
             bot.start(os.environ["DISCORD_TOKEN"]),
-            # no shared secret -> steam.py asks for the Steam Guard code on stdin
             steam_client.login(
                 os.environ["STEAM_USERNAME"],
                 os.environ["STEAM_PASSWORD"],
-                shared_secret=os.environ.get("STEAM_SHARED_SECRET") or None,
+                **shared_secret,
             ),
         )
 
