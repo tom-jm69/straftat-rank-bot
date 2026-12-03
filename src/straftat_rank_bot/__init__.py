@@ -9,6 +9,7 @@ SQLite (links.db) and every member's tier role is refreshed hourly.
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -626,27 +627,48 @@ async def unlink(
 async def setup_hook() -> None:
     bot.add_view(PanelView())
     refresh_ranks.start()
-    await tree.sync()
+    await sync_commands()
     await sync_avatar()
 
 
-async def sync_avatar() -> None:
-    """Upload avatar.png only when it differs from the last upload: Discord rate-limits
-    avatar changes and re-encodes images, so compare against our own stored hash."""
-    assert bot.user is not None  # setup_hook runs after login
-    image = (Path(__file__).parents[2] / "avatar.png").read_bytes()
-    digest = hashlib.sha256(image).hexdigest()
-    stored = await db.execute_fetchall(
-        "SELECT value FROM meta WHERE key = 'avatar_sha256'"
-    )
-    if stored and next(iter(stored))[0] == digest:
-        return
-    await bot.user.edit(avatar=image)
+async def unchanged(key: str, data: bytes) -> tuple[bool, str]:
+    """(True if data matches what was last uploaded under key, its sha256).
+
+    Discord rate-limits command syncs and avatar changes, so both are only
+    pushed when their content changed since the last successful upload."""
+    digest = hashlib.sha256(data).hexdigest()
+    stored = await db.execute_fetchall("SELECT value FROM meta WHERE key = ?", (key,))
+    return bool(stored) and next(iter(stored))[0] == digest, digest
+
+
+async def remember(key: str, digest: str) -> None:
     await db.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('avatar_sha256', ?)",
-        (digest,),
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, digest)
     )
     await db.commit()
+
+
+async def sync_commands() -> None:
+    payload = json.dumps(
+        [command.to_dict(tree) for command in tree.get_commands()], sort_keys=True
+    ).encode()
+    same, digest = await unchanged("commands_sha256", payload)
+    if same:
+        return
+    await tree.sync()
+    await remember("commands_sha256", digest)
+    log.info("synced slash commands (sha256 %s)", digest[:12])
+
+
+async def sync_avatar() -> None:
+    """Discord re-encodes avatars, so compare against our own hash of avatar.png."""
+    assert bot.user is not None  # setup_hook runs after login
+    image = (Path(__file__).parents[2] / "avatar.png").read_bytes()
+    same, digest = await unchanged("avatar_sha256", image)
+    if same:
+        return
+    await bot.user.edit(avatar=image)
+    await remember("avatar_sha256", digest)
     log.info("uploaded new bot avatar (sha256 %s)", digest[:12])
 
 
