@@ -8,6 +8,7 @@ SQLite (links.db) and every member's tier role is refreshed hourly.
 """
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -561,11 +562,27 @@ async def setup_hook() -> None:
     bot.add_view(PanelView())
     refresh_ranks.start()
     await tree.sync()
+    await sync_avatar()
+
+
+async def sync_avatar() -> None:
+    """Upload avatar.png only when it differs from the last upload: Discord rate-limits
+    avatar changes and re-encodes images, so compare against our own stored hash."""
     assert bot.user is not None  # setup_hook runs after login
-    if bot.user.avatar is None:  # only once: Discord rate-limits avatar changes
-        await bot.user.edit(
-            avatar=(Path(__file__).parents[2] / "avatar.png").read_bytes()
-        )
+    image = (Path(__file__).parents[2] / "avatar.png").read_bytes()
+    digest = hashlib.sha256(image).hexdigest()
+    stored = await db.execute_fetchall(
+        "SELECT value FROM meta WHERE key = 'avatar_sha256'"
+    )
+    if stored and next(iter(stored))[0] == digest:
+        return
+    await bot.user.edit(avatar=image)
+    await db.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('avatar_sha256', ?)",
+        (digest,),
+    )
+    await db.commit()
+    log.info("uploaded new bot avatar (sha256 %s)", digest[:12])
 
 
 bot.setup_hook = setup_hook
@@ -595,6 +612,9 @@ async def run() -> None:
         )
         await db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS links_steam_id ON links (steam_id)"
+        )
+        await db.execute(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
         await db.commit()
         await asyncio.gather(
