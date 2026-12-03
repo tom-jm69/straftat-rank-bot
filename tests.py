@@ -19,9 +19,16 @@ assert (
 )
 assert parse_tiers("5:a:b") == [(5, "a:b")]  # names may contain colons
 
-assert extract_code(" http://localhost/?code=abc123 ") == "abc123"
-assert extract_code("http://localhost/?code=abc123&state=x") == "abc123"
-assert extract_code("abc123") == "abc123"
+code = "Xy12abCD34efGH56ijKL78mnOP90qr"
+assert extract_code(f" http://localhost/?code={code} ") == code
+assert extract_code(f"http://localhost/?code={code}&state=x") == code
+assert extract_code(code) == code
+# anything that isn't a plain alphanumeric code is refused before it reaches Discord
+assert extract_code("http://localhost/?code=abc&grant_type=client_credentials") is None
+assert extract_code(f"http://localhost/?code={code}%26grant_type%3Dx") is None
+assert extract_code("abc123") is None
+assert extract_code("") is None
+assert extract_code("' OR 1=1 --") is None
 assert parse_profile("76561198417348470") == (76561198417348470, None)
 assert parse_profile("https://steamcommunity.com/profiles/76561198417348470/") == (
     76561198417348470,
@@ -44,4 +51,22 @@ assert parse_profile("https://steamcommunity.com/profiles/[U:1:457082742]") == (
 assert parse_profile(" some_name ") == (None, "some_name")
 assert parse_profile("https://example.com/x") == (None, None)
 assert parse_profile("two words") == (None, None)
+assert parse_profile("123") == (None, None)  # short number: not a SteamID64
+assert parse_profile("76561197960265728") == (None, None)  # account 0, invalid
+assert parse_profile("103582791429521412") == (None, None)  # a group, not a user
+assert parse_profile("[g:1:4]") == (None, None)
+assert parse_profile("99999999999999999999") == (None, None)
+# only steamcommunity.com profile links, nothing else
+assert parse_profile("https://evil.com/?steamcommunity.com/id/foo") == (None, None)
+assert parse_profile("https://steamcommunity.com.evil.com/id/foo") == (None, None)
+assert parse_profile("https://evil.com/id/foo") == (None, None)
+assert parse_profile("http://localhost:8080/") == (None, None)
+assert parse_profile("steamcommunity.com/id/../../x") == (None, None)
+assert parse_profile("steamcommunity.com/id/foo%2F..") == (None, None)
+assert parse_profile("steamcommunity.com/groups/Valve") == (None, None)
+assert parse_profile("https://steamcommunity.com/profiles/103582791429521412") == (
+    None,
+    None,
+)
+assert parse_profile("STEAMCOMMUNITY.COM/ID/Some_Name") == (None, "Some_Name")
 print("ok")

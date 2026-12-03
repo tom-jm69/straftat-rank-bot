@@ -50,10 +50,11 @@ def tier_for(rank: int, tiers: list[tuple[int, str]]) -> str | None:
     return next((name for limit, name in tiers if rank <= limit), None)
 
 
-def extract_code(pasted: str) -> str:
-    """Accepts the whole redirect URL or just the code."""
+def extract_code(pasted: str) -> str | None:
+    """Accepts the whole redirect URL or just the code; None unless it looks like an OAuth code."""
     pasted = pasted.strip()
-    return parse_qs(urlparse(pasted).query).get("code", [pasted])[0]
+    code = parse_qs(urlparse(pasted).query).get("code", [pasted])[0]
+    return code if re.fullmatch(r"[A-Za-z0-9]{10,64}", code) else None
 
 
 _send_proto = SteamWebSocket.send_proto
@@ -102,22 +103,48 @@ db: aiosqlite.Connection  # opened in run()
 log = logging.getLogger("straftat-rank-bot")
 
 
+def is_user_id(steam_id: steam.ID) -> bool:
+    """A well-formed ID of a normal user account (not a group, game server or other universe)."""
+    return (
+        steam_id.type == steam.Type.Individual
+        and steam_id.universe == steam.Universe.Public
+        and steam_id.is_valid()
+    )
+
+
+PROFILE_URL = re.compile(
+    r"(?:https?://)?(?:www\.)?steamcommunity\.com/(id|profiles)/([^/?#\s]+)/?(?:[?#]\S*)?",
+    re.IGNORECASE,
+)
+VANITY_NAME = re.compile(r"[A-Za-z0-9_-]{2,32}")
+
+
 def parse_profile(profile: str) -> tuple[int | None, str | None]:
     """Member input -> (SteamID64, None) or (None, custom URL name); (None, None) if unusable.
 
     Every numeric form (SteamID64, STEAM_0:x:y, [U:1:x], /profiles/<id> links) converts
-    locally. Only custom URL names (/id/<name>) need Steam to look them up.
+    locally. Only custom URL names (/id/<name>) need Steam to look them up. The input is
+    never requested as a URL: only a validated ID or name is taken out of it, and anything
+    that isn't a steamcommunity.com profile link is rejected.
     """
-    profile = profile.strip().rstrip("/")
-    if m := re.search(r"steamcommunity\.com/id/([^/?#]+)", profile):
-        return None, m[1]
-    if m := re.search(r"steamcommunity\.com/profiles/([^/?#]+)", profile):
-        profile = m[1]
+    profile = profile.strip()
+    if m := PROFILE_URL.fullmatch(profile):
+        kind, profile = m[1].lower(), m[2]
+        if kind == "id":
+            return (None, profile) if VANITY_NAME.fullmatch(profile) else (None, None)
+    elif "/" in profile or "." in profile:  # some other URL or domain
+        return None, None
     try:
-        return steam.ID(profile).id64, None
+        steam_id = steam.ID(profile)
     except steam.InvalidID:
-        pass
-    if re.fullmatch(r"[\w-]{2,32}", profile):  # bare custom URL name
+        if profile.isdigit():  # a number that isn't a Steam ID, not a custom URL name
+            return None, None
+    else:
+        # a bare number must be the full SteamID64; steam.ID would also read "123" as account 123
+        if profile.isdigit() and steam_id.id64 != int(profile):
+            return None, None
+        return (steam_id.id64, None) if is_user_id(steam_id) else (None, None)
+    if VANITY_NAME.fullmatch(profile):  # bare custom URL name
         return None, profile
     return None, None
 
@@ -359,11 +386,12 @@ class PasteModal(discord.ui.Modal, title="Paste the localhost link"):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
+        code = extract_code(self.pasted.value)
         try:
-            user_id, steam_id = await steam_id_from_oauth(
-                extract_code(self.pasted.value)
-            )
-        except aiohttp.ClientResponseError:
+            if code is None:
+                raise ValueError("not an OAuth code")
+            user_id, steam_id = await steam_id_from_oauth(code)
+        except (aiohttp.ClientResponseError, ValueError):
             return await interaction.followup.send(
                 "That link didn't work (codes are single-use and expire after a few minutes). "
                 "Click **Authorize** again for a fresh one.",
@@ -471,7 +499,7 @@ class ProfileModal(discord.ui.Modal, title="Verify your STRAFTAT rank"):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         steam_id = await resolve_steam_id(self.profile.value)
-        if steam_id is None or steam_id.type != steam.Type.Individual:
+        if steam_id is None or not is_user_id(steam_id):
             return await interaction.followup.send(
                 "Couldn't find that Steam profile.", ephemeral=True
             )
@@ -613,10 +641,9 @@ async def unlink(
         rows = await db.execute_fetchall(
             "SELECT user_id, steam_id FROM links WHERE user_id = ?", (member.id,)
         )
-    elif steam_id is not None and steam_id.strip().isdigit():
+    elif steam_id is not None and (id64 := parse_profile(steam_id)[0]) is not None:
         rows = await db.execute_fetchall(
-            "SELECT user_id, steam_id FROM links WHERE steam_id = ?",
-            (int(steam_id.strip()),),
+            "SELECT user_id, steam_id FROM links WHERE steam_id = ?", (id64,)
         )
     else:
         rows = []
