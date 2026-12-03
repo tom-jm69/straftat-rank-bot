@@ -440,7 +440,13 @@ class ProfileModal(discord.ui.Modal, title="Verify your STRAFTAT rank"):
                 ),
                 ephemeral=True,
             )
-        code = f"STR-{secrets.token_hex(3).upper()}"
+        # same account as last time: keep the code, so retries don't need another
+        # profile edit (Steam rate-limits summary changes)
+        previous = pending.get(interaction.user.id)
+        if previous and previous[0] == steam_id:
+            code = previous[1]
+        else:
+            code = f"STR-{secrets.token_hex(3).upper()}"
         pending[interaction.user.id] = (steam_id, code)
         embed = card(
             "info",
