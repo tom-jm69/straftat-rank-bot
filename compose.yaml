@@ -1,0 +1,16 @@
+services:
+  bot:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE: /data/links.db
+    volumes:
+      - data:/data
+    restart: unless-stopped
+    # without STEAM_SHARED_SECRET, steam.py asks for the Steam Guard code on stdin:
+    # `docker compose attach bot`, type the code, detach with Ctrl+P Ctrl+Q
+    stdin_open: true
+    tty: true
+
+volumes:
+  data:
