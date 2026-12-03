@@ -282,7 +282,7 @@ async def grant_rank(
     rank, score = result
     role = await apply_roles(interaction.user, rank)
     await interaction.followup.send(
-        f"Verified {who}! Rank **#{rank}** (score {score}). "
+        f"Verified {who}! Rank **#{rank}** (score {score}) on `{config['leaderboard']}`. "
         + (
             f"You got {role.mention}."
             if role
