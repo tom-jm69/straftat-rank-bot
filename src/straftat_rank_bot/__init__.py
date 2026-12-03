@@ -9,6 +9,7 @@ clicks "Check". The bot reads their entry on the game's Steam leaderboard
 import asyncio
 import os
 import secrets
+from pathlib import Path
 
 import discord
 import steam
@@ -140,6 +141,8 @@ async def verification(interaction: discord.Interaction) -> None:
 async def setup_hook() -> None:
     bot.add_view(PanelView())
     await tree.sync()
+    if bot.user.avatar is None:  # only once: Discord rate-limits avatar changes
+        await bot.user.edit(avatar=(Path(__file__).parents[2] / "avatar.png").read_bytes())
 
 
 bot.setup_hook = setup_hook
