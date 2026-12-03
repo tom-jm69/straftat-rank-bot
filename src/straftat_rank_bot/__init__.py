@@ -1,21 +1,28 @@
 """Discord bot: verify a member's STRAFTAT competitive rank and give them a role.
 
-Flow: an admin runs /verification to post a panel. A member clicks "Verify rank",
-enters their Steam profile, puts a one-time code into their Steam profile name,
-clicks "Check". The bot reads their entry on the game's Steam leaderboard
-(via a logged-in Steam account) and assigns the matching tier role.
+Flow: an admin runs /verification to post a panel. A member clicks "Verify rank" and
+proves which Steam account is theirs, either
+- via Discord OAuth: they authorize the app, land on a dead http://localhost/?code=…
+  page and paste that URL back; the bot reads the Steam account linked in Discord, or
+- fallback: they put a one-time code into their Steam profile name and click "Check".
+The bot then reads their entry on the game's Steam leaderboard (via a logged-in
+Steam account) and assigns the matching tier role.
 """
 
 import asyncio
 import os
 import secrets
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlparse
 
+import aiohttp
 import discord
 import steam
 from discord import app_commands
 
 STRAFTAT_APP_ID = 2386720
+DISCORD_API = "https://discord.com/api/v10"
+REDIRECT_URI = "http://localhost/"  # must also be added under OAuth2 -> Redirects in the Developer Portal
 
 
 def parse_tiers(spec: str) -> list[tuple[int, int]]:
@@ -25,6 +32,12 @@ def parse_tiers(spec: str) -> list[tuple[int, int]]:
 
 def tier_for(rank: int, tiers: list[tuple[int, int]]) -> int | None:
     return next((role for limit, role in tiers if rank <= limit), None)
+
+
+def extract_code(pasted: str) -> str:
+    """Accepts the whole redirect URL or just the code."""
+    pasted = pasted.strip()
+    return parse_qs(urlparse(pasted).query).get("code", [pasted])[0]
 
 
 steam_client = steam.Client()
@@ -51,6 +64,99 @@ async def fetch_rank(steam_id: steam.ID) -> tuple[int, int] | None:
     return None
 
 
+async def grant_rank(interaction: discord.Interaction, steam_id: steam.ID, who: str, note: str = "") -> None:
+    result = await fetch_rank(steam_id)
+    if result is None:
+        return await interaction.followup.send(
+            f"{who} has no entry on the `{config['leaderboard']}` leaderboard. Play a ranked match first.",
+            ephemeral=True,
+        )
+    rank, score = result
+
+    tiers = config["tiers"]
+    member = interaction.user
+    role_id = tier_for(rank, tiers)
+    stale = [r for r in member.roles if r.id in {role for _, role in tiers} and r.id != role_id]
+    if stale:
+        await member.remove_roles(*stale, reason="STRAFTAT rank verification")
+    role = interaction.guild.get_role(role_id) if role_id else None
+    if role:
+        await member.add_roles(role, reason=f"STRAFTAT rank #{rank} (steam {steam_id.id64})")
+    await interaction.followup.send(
+        f"Verified {who}! Rank **#{rank}** (score {score}). "
+        + (f"You got {role.mention}." if role else "Not high enough for a rank role yet.")
+        + note,
+        ephemeral=True,
+    )
+
+
+async def steam_id_from_oauth(code: str) -> tuple[int, steam.ID | None]:
+    """Exchange an OAuth code -> (discord user id who authorized, their Discord-verified Steam account or None)."""
+    async with aiohttp.ClientSession() as http:
+        async with http.post(
+            f"{DISCORD_API}/oauth2/token",
+            data={"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT_URI},
+            auth=aiohttp.BasicAuth(str(bot.application_id), config["client_secret"]),
+        ) as r:
+            r.raise_for_status()
+            headers = {"Authorization": f"Bearer {(await r.json())['access_token']}"}
+        async with http.get(f"{DISCORD_API}/users/@me", headers=headers) as r:
+            r.raise_for_status()
+            user_id = int((await r.json())["id"])
+        async with http.get(f"{DISCORD_API}/users/@me/connections", headers=headers) as r:
+            r.raise_for_status()
+            connections = await r.json()
+    steam_ids = [c["id"] for c in connections if c["type"] == "steam" and c.get("verified")]
+    return user_id, steam.ID(int(steam_ids[0])) if steam_ids else None
+
+
+class PasteModal(discord.ui.Modal, title="Paste the localhost link"):
+    pasted = discord.ui.TextInput(label="The http://localhost/?code=… URL", max_length=500)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            user_id, steam_id = await steam_id_from_oauth(extract_code(self.pasted.value))
+        except aiohttp.ClientResponseError:
+            return await interaction.followup.send(
+                "That link didn't work (codes are single-use and expire after a few minutes). "
+                "Click **Authorize** again for a fresh one.",
+                ephemeral=True,
+            )
+        if user_id != interaction.user.id:  # someone else's authorization doesn't prove *your* Steam account
+            return await interaction.followup.send("That link belongs to a different Discord account.", ephemeral=True)
+        if steam_id is None:
+            return await interaction.followup.send(
+                "No verified Steam account is linked to your Discord (Settings → Connections). "
+                "Link one and try again, or use **Steam name code instead**.",
+                view=FallbackView(),
+                ephemeral=True,
+            )
+        await grant_rank(interaction, steam_id, f"Steam account `{steam_id.id64}`")
+
+
+class FallbackView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=900)
+
+    @discord.ui.button(label="Steam name code instead", style=discord.ButtonStyle.secondary)
+    async def fallback(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.send_modal(ProfileModal())
+
+
+class OAuthView(FallbackView):
+    def __init__(self) -> None:
+        super().__init__()
+        query = urlencode(
+            {"client_id": bot.application_id, "response_type": "code", "redirect_uri": REDIRECT_URI, "scope": "identify connections"}
+        )
+        self.add_item(discord.ui.Button(label="1. Authorize", url=f"https://discord.com/oauth2/authorize?{query}", row=0))
+
+    @discord.ui.button(label="2. Paste link", style=discord.ButtonStyle.primary, row=0)
+    async def paste(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.send_modal(PasteModal())
+
+
 class CheckView(discord.ui.View):
     def __init__(self) -> None:
         super().__init__(timeout=900)
@@ -70,30 +176,8 @@ class CheckView(discord.ui.View):
                 ephemeral=True,
             )
 
-        result = await fetch_rank(steam_id)
-        if result is None:
-            return await interaction.followup.send(
-                f"`{user.name}` has no entry on the `{config['leaderboard']}` leaderboard. Play a ranked match first.",
-                ephemeral=True,
-            )
-        rank, score = result
         del pending[interaction.user.id]
-
-        tiers = config["tiers"]
-        member = interaction.user
-        role_id = tier_for(rank, tiers)
-        stale = [r for r in member.roles if r.id in {role for _, role in tiers} and r.id != role_id]
-        if stale:
-            await member.remove_roles(*stale, reason="STRAFTAT rank verification")
-        role = interaction.guild.get_role(role_id) if role_id else None
-        if role:
-            await member.add_roles(role, reason=f"STRAFTAT rank #{rank} (steam {steam_id.id64})")
-        await interaction.followup.send(
-            f"Verified! Rank **#{rank}** (score {score}). "
-            + (f"You got {role.mention}." if role else "Not high enough for a rank role yet.")
-            + " You can change your Steam name back now.",
-            ephemeral=True,
-        )
+        await grant_rank(interaction, steam_id, f"`{user.name}`", " You can change your Steam name back now.")
 
 
 class ProfileModal(discord.ui.Modal, title="Verify your STRAFTAT rank"):
@@ -122,7 +206,16 @@ class PanelView(discord.ui.View):
 
     @discord.ui.button(label="Verify rank", style=discord.ButtonStyle.primary, custom_id="straftat:verify")
     async def verify(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
-        await interaction.response.send_modal(ProfileModal())
+        if not config["client_secret"]:
+            return await interaction.response.send_modal(ProfileModal())
+        await interaction.response.send_message(
+            "**1.** Click **Authorize** and allow access. Your browser then opens a `localhost` page that "
+            "fails to load, that's expected.\n"
+            "**2.** Copy the whole URL from the address bar, click **Paste link** and paste it.\n\n"
+            "No Steam account linked in Discord? Use **Steam name code instead**.",
+            view=OAuthView(),
+            ephemeral=True,
+        )
 
 
 @tree.command(description="Post the STRAFTAT rank verification panel in this channel")
@@ -151,6 +244,7 @@ bot.setup_hook = setup_hook
 async def run() -> None:
     config["leaderboard"] = os.environ.get("LEADERBOARD", "CompScore1v1")
     config["tiers"] = parse_tiers(os.environ["RANK_ROLES"])
+    config["client_secret"] = os.environ.get("DISCORD_CLIENT_SECRET")  # unset -> only the Steam name code flow
     async with bot, steam_client:
         await asyncio.gather(
             bot.start(os.environ["DISCORD_TOKEN"]),
