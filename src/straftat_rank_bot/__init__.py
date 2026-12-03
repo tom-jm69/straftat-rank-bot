@@ -30,7 +30,7 @@ STRAFTAT_APP_ID = 2386720
 
 DEFAULT_TIERS = (
     "10:Top 10,50:R 50,100:R 100,250:R 250,500:R 500,1000:R 1k,5000:R 5k,"
-    "10000:R 10K,25000:R 25K,50000:R 50K,100000:R 100K,5000000:R 5000K"
+    "10000:R 10K,25000:R 25K,50000:R 50K,100000:R 100K,500000:R 500K"
 )
 
 
@@ -80,7 +80,7 @@ pending: dict[int, tuple[steam.ID, str]] = (
 
 class Config(TypedDict):
     leaderboard: str
-    tiers: list[tuple[int, str]]  # (rank limit, role name), best rank first
+    tiers: list[tuple[int, str]]  # (rank limit, role name), best rank first; ranks past the last limit get no tier role
     unverified_role: str | None  # role name for members without a verified account
 
 
