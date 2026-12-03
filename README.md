@@ -33,4 +33,14 @@ uv run --env-file .env straftat-rank-bot
 - Use a separate Steam account for the bot. If it has Steam Guard and no `STEAM_SHARED_SECRET`,
   type the code into the terminal at startup.
 
+### Docker
+
+```sh
+docker compose up -d --build
+docker compose attach bot   # only without STEAM_SHARED_SECRET: type the Steam Guard code, then Ctrl+P Ctrl+Q
+docker compose logs -f
+```
+
+The database lives in the `data` volume (`/data/links.db`).
+
 Self-check: `uv run python tests.py`
