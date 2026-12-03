@@ -2,8 +2,9 @@
 
 Discord bot that verifies a member's STRAFTAT competitive rank and gives them a role.
 
-STRAFTAT has no public rank API: ranks live in private Steamworks leaderboards
-(`CompScore1v1`, `CompScore2v2`) that only a logged-in Steam client can read.
+STRAFTAT has no public rank API: ranks live in private Steamworks leaderboards that only a logged-in
+Steam client can read. The main menu rank is `TestLeaderboard` (the default); the competitive rating
+boards are `CompScore1v1` and `CompScore2v2`.
 The bot logs into a Steam account with [steam.py](https://github.com/Gobot1234/steam.py) to read them.
 
 ## Flow

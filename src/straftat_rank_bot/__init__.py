@@ -565,7 +565,7 @@ bot.setup_hook = setup_hook
 async def run() -> None:
     global config
     config = Config(
-        leaderboard=os.environ.get("LEADERBOARD", "CompScore1v1"),
+        leaderboard=os.environ.get("LEADERBOARD", "TestLeaderboard"),
         tiers=parse_tiers(os.environ.get("RANK_ROLES") or DEFAULT_TIERS),
         unverified_role=os.environ.get("UNVERIFIED_ROLE", "Not verified") or None,
     )
