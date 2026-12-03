@@ -15,7 +15,7 @@ import re
 import secrets
 import sys
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import Literal, TypedDict, cast
 
 import aiohttp
 import aiosqlite
@@ -247,6 +247,21 @@ async def on_member_join(member: discord.Member) -> None:
         await apply_roles(member, None, verified=False)
 
 
+COLORS = {
+    "ok": discord.Color.green(),
+    "error": discord.Color.red(),
+    "warn": discord.Color.orange(),
+    "info": discord.Color.blurple(),
+}
+
+
+def card(
+    kind: Literal["ok", "error", "warn", "info"], title: str, text: str | None = None
+) -> discord.Embed:
+    """All bot replies share this look: colored by outcome, short title, optional body."""
+    return discord.Embed(title=title, description=text, color=COLORS[kind])
+
+
 async def grant_rank(
     interaction: discord.Interaction, steam_id: steam.ID, who: str, note: str = ""
 ) -> None:
@@ -259,8 +274,12 @@ async def grant_rank(
     )
     if taken:
         await interaction.followup.send(
-            "That Steam account is already verified by another Discord account. "
-            "Ask a moderator if that's wrong.",
+            embed=card(
+                "error",
+                "Steam account already taken",
+                "That Steam account is already verified by another Discord account. "
+                "Ask a moderator if that's wrong.",
+            ),
             ephemeral=True,
         )
         return
@@ -276,31 +295,35 @@ async def grant_rank(
     except steam.WSException:
         log.exception("leaderboard lookup failed for %s", steam_id.id64)
         return await interaction.followup.send(
-            "Linked your account, but the Steam leaderboard can't be read right now. "
-            "Your role is set automatically at the next hourly refresh.",
+            embed=card(
+                "warn",
+                "Linked, rank pending",
+                "Your account is linked, but the Steam leaderboard can't be read right now. "
+                "Your role is set automatically at the next hourly refresh.",
+            ),
             ephemeral=True,
         )
     if result is None:
         await apply_roles(interaction.user, None)
         return await interaction.followup.send(
-            f"Linked {who}, but it has no entry on the `{config['leaderboard']}` leaderboard yet. "
-            "Play a ranked match; your role updates automatically within an hour."
-            + note,
+            embed=card(
+                "warn",
+                "Linked, but not ranked yet",
+                f"{who} has no entry on the `{config['leaderboard']}` leaderboard yet. "
+                "Play a match; your role updates automatically within an hour." + note,
+            ),
             ephemeral=True,
         )
     rank, score = result
     role = await apply_roles(interaction.user, rank)
-    await interaction.followup.send(
-        f"Verified {who}! Rank **#{rank}** (score {score}) on `{config['leaderboard']}`. "
-        + (
-            f"You got {role.mention}."
-            if role
-            else "Not high enough for a rank role yet."
-        )
-        + " Your role updates automatically every hour."
-        + note,
-        ephemeral=True,
+    embed = card("ok", "✅ Verified", f"{who} is now linked to your Discord account.")
+    embed.add_field(name="Rank", value=f"**#{rank:,}**")
+    embed.add_field(name="Score", value=f"{score:,}")
+    embed.add_field(name="Role", value=role.mention if role else "none yet")
+    embed.set_footer(
+        text=f"{config['leaderboard']} · your role updates every hour.{note}"
     )
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 @tasks.loop(hours=1)
@@ -355,7 +378,11 @@ class CheckView(discord.ui.View):
         await interaction.response.defer(ephemeral=True, thinking=True)
         if interaction.user.id not in pending:
             return await interaction.followup.send(
-                "No verification in progress. Click **Verify rank** again.",
+                embed=card(
+                    "error",
+                    "No verification in progress",
+                    "Click **Verify rank** again.",
+                ),
                 ephemeral=True,
             )
         steam_id, code = pending[interaction.user.id]
@@ -363,14 +390,23 @@ class CheckView(discord.ui.View):
         summary = await fetch_summary(steam_id)
         if summary is None:
             return await interaction.followup.send(
-                "Your Steam profile isn't public, so the bot can't read the summary. "
-                "Set it to public (Edit Profile → Privacy Settings → My profile: Public) and click **Check** again.",
+                embed=card(
+                    "error",
+                    "Steam profile isn't public",
+                    "The bot can't read your summary. Set your profile to public "
+                    "(Edit Profile → Privacy Settings → My profile: **Public**) and click **Check** again.",
+                ),
                 ephemeral=True,
             )
         if code not in summary:
             return await interaction.followup.send(
-                f"Your Steam profile summary doesn't contain `{code}` yet. "
-                "Steam can take a minute to update, try again shortly. Your profile must be public.",
+                embed=card(
+                    "warn",
+                    "Code not found yet",
+                    f"Your Steam profile summary doesn't contain `{code}` yet. "
+                    "Steam can take a minute to update, try again shortly. "
+                    "Your profile must be public.",
+                ),
                 ephemeral=True,
             )
 
@@ -395,16 +431,28 @@ class ProfileModal(discord.ui.Modal, title="Verify your STRAFTAT rank"):
         steam_id = await resolve_steam_id(self.profile.value)
         if steam_id is None or not is_user_id(steam_id):
             return await interaction.followup.send(
-                "Couldn't find that Steam profile.", ephemeral=True
+                embed=card(
+                    "error",
+                    "Steam profile not found",
+                    "Use your profile link (`steamcommunity.com/id/…` or `/profiles/…`) "
+                    "or your SteamID64.",
+                ),
+                ephemeral=True,
             )
         code = f"STR-{secrets.token_hex(3).upper()}"
         pending[interaction.user.id] = (steam_id, code)
-        await interaction.followup.send(
-            f"Add **`{code}`** to your Steam profile summary (Edit Profile → About → Summary), save, "
-            "then click **Check**. This proves the account is yours.",
-            view=CheckView(),
-            ephemeral=True,
+        embed = card(
+            "info",
+            "Prove it's your Steam account",
+            f"# `{code}`\n"
+            "**1.** Open Steam → **Edit Profile** → **About** → **Summary**\n"
+            "**2.** Paste the code anywhere in your summary and save\n"
+            "**3.** Click **Check** below",
         )
+        embed.set_footer(
+            text="Your profile must be public. The code is valid for 15 minutes."
+        )
+        await interaction.followup.send(embed=embed, view=CheckView(), ephemeral=True)
 
 
 async def start_verification(interaction: discord.Interaction) -> None:
@@ -429,7 +477,7 @@ class ReplaceView(discord.ui.View):
         self, interaction: discord.Interaction, _: discord.ui.Button["ReplaceView"]
     ) -> None:
         await interaction.response.edit_message(
-            content="Kept your verified account.", view=None
+            embed=card("ok", "Kept your verified account"), view=None
         )
 
 
@@ -453,9 +501,13 @@ class PanelView(discord.ui.View):
         if linked:
             (steam_id,) = next(iter(linked))
             await interaction.response.send_message(
-                f"You're already verified with Steam account `{steam_id}`. "
-                "Are you sure you want to replace it with a new one? "
-                "Your current account stays verified until the new one succeeds.",
+                embed=card(
+                    "warn",
+                    "Already verified",
+                    f"You're verified with Steam account `{steam_id}`. "
+                    "Replace it with a new one?\n"
+                    "Your current account stays verified until the new one succeeds.",
+                ),
                 view=ReplaceView(),
                 ephemeral=True,
             )
@@ -469,7 +521,8 @@ class PanelView(discord.ui.View):
 async def verification(interaction: discord.Interaction) -> None:
     if not isinstance(interaction.channel, discord.abc.Messageable):
         await interaction.response.send_message(
-            "Can't post in this kind of channel, use a text channel.", ephemeral=True
+            embed=card("error", "Can't post here", "Use a text channel."),
+            ephemeral=True,
         )
         return
     assert interaction.guild is not None  # guild_only
@@ -480,11 +533,14 @@ async def verification(interaction: discord.Interaction) -> None:
         f" → {(await role_named(guild, name)).mention}"
         for limit, name in config["tiers"]
     ]
-    embed = discord.Embed(
-        title="STRAFTAT rank verification",
-        description="Click the button to verify your rank and get your role.\n\n"
-        + "\n".join(lines),
+    embed = card(
+        "info",
+        "🎯 STRAFTAT rank verification",
+        "Link your Steam account to get a role for your leaderboard rank. "
+        "Roles update automatically every hour.",
     )
+    embed.add_field(name="Rank roles", value="\n".join(lines), inline=False)
+    embed.set_footer(text="Click Verify rank to start")
     await interaction.channel.send(embed=embed, view=PanelView())
 
     # members who were here before the bot never got the "Not verified" role on join
@@ -501,7 +557,12 @@ async def verification(interaction: discord.Interaction) -> None:
             await member.add_roles(unverified, reason="STRAFTAT: not verified yet")
             tagged += 1
     await interaction.followup.send(
-        f"Panel posted. Gave {tagged} member(s) the unverified role.", ephemeral=True
+        embed=card(
+            "ok",
+            "Panel posted",
+            f"Gave {tagged} member(s) the unverified role.",
+        ),
+        ephemeral=True,
     )
 
 
@@ -519,7 +580,7 @@ async def unlink(
 ) -> None:
     if (member is None) == (steam_id is None):
         await interaction.response.send_message(
-            "Give either a member or a Steam ID.", ephemeral=True
+            embed=card("error", "Give either a member or a Steam ID"), ephemeral=True
         )
         return
     if member is not None:
@@ -534,7 +595,7 @@ async def unlink(
         rows = []
     if not rows:
         await interaction.response.send_message(
-            "No verified link found.", ephemeral=True
+            embed=card("error", "No verified link found"), ephemeral=True
         )
         return
     user_id, linked_steam_id = next(iter(rows))
@@ -551,8 +612,12 @@ async def unlink(
     if holder is not None:
         await apply_roles(holder, None, verified=False)
     await interaction.response.send_message(
-        f"Unlinked <@{user_id}> from Steam account `{linked_steam_id}`"
-        + (" and removed their rank role." if holder else "."),
+        embed=card(
+            "ok",
+            "Unlinked",
+            f"<@{user_id}> is no longer linked to Steam account `{linked_steam_id}`"
+            + (" and lost their rank role." if holder else "."),
+        ),
         ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none(),
     )
