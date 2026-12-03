@@ -12,7 +12,7 @@ The bot logs into a Steam account with [steam.py](https://github.com/Gobot1234/s
 1. An admin runs `/verification` in a channel. The bot posts a panel with a **Verify rank** button.
 2. A member clicks it, enters their Steam profile, puts a one-time code in their Steam profile
    summary (profile must be public) and clicks **Check**. That proves the account is theirs.
-3. The bot looks up their leaderboard rank and gives them the matching tier role (`Top 10`, `R 50`, … `R 500K`,
+3. The bot looks up their leaderboard rank and gives them the matching tier role (`Top 10`, `R 50`, … `R 500K`, and `500K >` for everyone ranked lower,
    see `RANK_ROLES` in `.env.example`), removing any other tier role. Roles are matched by name and created if missing.
    Members without a verified account get the `Not verified` role (on join, and when `/verification` is posted).
 4. Verified links are saved in SQLite, `links.db` (gitignored, path via `DATABASE`). Every hour the bot re-reads all linked

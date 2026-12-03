@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 from pathlib import Path
 from typing import TypedDict, cast
 
@@ -30,14 +31,21 @@ STRAFTAT_APP_ID = 2386720
 
 DEFAULT_TIERS = (
     "10:Top 10,50:R 50,100:R 100,250:R 250,500:R 500,1000:R 1k,5000:R 5k,"
-    "10000:R 10K,25000:R 25K,50000:R 50K,100000:R 100K,500000:R 500K"
+    "10000:R 10K,25000:R 25K,50000:R 50K,100000:R 100K,500000:R 500K,*:500K >"
 )
 
 
+EVERYONE_ELSE = sys.maxsize  # limit of a "*" tier: every rank past the other tiers
+
+
 def parse_tiers(spec: str) -> list[tuple[int, str]]:
-    """ "10:Top 10,50:R 50" -> [(10, "Top 10"), (50, "R 50")]: rank <= 10 gets "Top 10", <= 50 "R 50"."""
+    """ "10:Top 10,50:R 50,*:50 >" -> [(10, "Top 10"), (50, "R 50"), (EVERYONE_ELSE, "50 >")]:
+    rank <= 10 gets "Top 10", <= 50 "R 50", anything worse "50 >"."""
     pairs = (part.split(":", 1) for part in spec.split(","))
-    return sorted((int(rank), name.strip()) for rank, name in pairs)
+    return sorted(
+        (EVERYONE_ELSE if rank.strip() == "*" else int(rank), name.strip())
+        for rank, name in pairs
+    )
 
 
 def tier_for(rank: int, tiers: list[tuple[int, str]]) -> str | None:
@@ -80,7 +88,7 @@ pending: dict[int, tuple[steam.ID, str]] = (
 
 class Config(TypedDict):
     leaderboard: str
-    tiers: list[tuple[int, str]]  # (rank limit, role name), best rank first; ranks past the last limit get no tier role
+    tiers: list[tuple[int, str]]  # (rank limit, role name), best rank first
     unverified_role: str | None  # role name for members without a verified account
 
 
@@ -467,7 +475,8 @@ async def verification(interaction: discord.Interaction) -> None:
     guild = interaction.guild
     await interaction.response.defer(ephemeral=True, thinking=True)
     lines = [
-        f"Top **{limit:,}** → {(await role_named(guild, name)).mention}"
+        f"{'Everyone else' if limit == EVERYONE_ELSE else f'Top **{limit:,}**'}"
+        f" → {(await role_named(guild, name)).mention}"
         for limit, name in config["tiers"]
     ]
     embed = discord.Embed(

@@ -12,10 +12,13 @@ assert tier_for(10, tiers) == "Top 10"
 assert tier_for(11, tiers) == "R 100"
 assert tier_for(1000, tiers) == "R 1k"
 assert tier_for(1001, tiers) is None
-assert (
-    parse_tiers(DEFAULT_TIERS)[0] == (10, "Top 10")
-    and len(parse_tiers(DEFAULT_TIERS)) == 12
-)
+default = parse_tiers(DEFAULT_TIERS)
+assert len(default) == 13 and default[0] == (10, "Top 10")
+assert tier_for(500_000, default) == "R 500K"
+assert tier_for(500_001, default) == "500K >"  # past 500k: catch-all role
+assert tier_for(102_939, default) == "R 500K"
+assert tier_for(6_179, default) == "R 10K"
+assert tier_for(11, parse_tiers("10:a")) is None  # without "*" worse ranks get none
 assert parse_tiers("5:a:b") == [(5, "a:b")]  # names may contain colons
 
 assert parse_profile("76561198417348470") == (76561198417348470, None)
