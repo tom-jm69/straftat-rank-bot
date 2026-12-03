@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Literal, TypedDict, cast
@@ -242,7 +243,8 @@ async def on_member_join(member: discord.Member) -> None:
     if not config["unverified_role"] or member.bot:
         return
     linked = await db.execute_fetchall(
-        "SELECT 1 FROM links WHERE user_id = ?", (member.id,)
+        "SELECT 1 FROM links WHERE guild_id = ? AND user_id = ?",
+        (member.guild.id, member.id),
     )
     if not linked:  # linked members get their tier role back at the next refresh
         await apply_roles(member, None, verified=False)
@@ -263,17 +265,54 @@ def card(
     return discord.Embed(title=title, description=text, color=COLORS[kind])
 
 
+async def init_db(conn: aiosqlite.Connection) -> None:
+    """Create the schema; links are per server: one Steam account per member per server
+    and vice versa, enforced by the database itself."""
+    columns = await conn.execute_fetchall("PRAGMA table_info(links)")
+    if columns and sum(1 for c in columns if c[5]) == 1:
+        # pre-per-server schema keyed on user_id alone: rebuild with the same rows
+        await conn.execute("ALTER TABLE links RENAME TO links_old")
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS links (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, "
+        "steam_id INTEGER NOT NULL, PRIMARY KEY (guild_id, user_id), UNIQUE (guild_id, steam_id))"
+    )
+    if columns and sum(1 for c in columns if c[5]) == 1:
+        await conn.execute(
+            "INSERT INTO links (guild_id, user_id, steam_id) "
+            "SELECT guild_id, user_id, steam_id FROM links_old"
+        )
+        await conn.execute("DROP TABLE links_old")
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+    await conn.commit()
+
+
+async def save_link(guild_id: int, user_id: int, steam_id: int) -> bool:
+    """Link (or re-link) a member's Steam account; False if another member of the
+    server already holds that Steam account. Atomic: the UNIQUE (guild_id, steam_id)
+    constraint rejects concurrent claims instead of one silently replacing the other."""
+    try:
+        await db.execute(
+            "INSERT INTO links (guild_id, user_id, steam_id) VALUES (?, ?, ?) "
+            "ON CONFLICT (guild_id, user_id) DO UPDATE SET steam_id = excluded.steam_id",
+            (guild_id, user_id, steam_id),
+        )
+        await db.commit()
+    except sqlite3.IntegrityError:
+        await db.rollback()
+        return False
+    return True
+
+
 async def grant_rank(
     interaction: discord.Interaction, steam_id: steam.ID, who: str, note: str = ""
 ) -> None:
     assert isinstance(interaction.user, discord.Member)  # panels only exist in servers
-    # one Steam account per Discord user and vice versa: re-verifying replaces your own link,
-    # but a Steam account someone else already verified can't be claimed again
-    taken = await db.execute_fetchall(
-        "SELECT 1 FROM links WHERE steam_id = ? AND user_id != ?",
-        (steam_id.id64, interaction.user.id),
-    )
-    if taken:
+    assert interaction.guild_id is not None
+    # ownership is proven at this point, so remember the link even if they're unranked:
+    # the refresh picks them up later. Re-verifying replaces your own link only.
+    if not await save_link(interaction.guild_id, interaction.user.id, steam_id.id64):
         await interaction.followup.send(
             embed=card(
                 "error",
@@ -284,12 +323,6 @@ async def grant_rank(
             ephemeral=True,
         )
         return
-    # ownership is proven at this point, so remember the link even if they're unranked: the refresh picks them up later
-    await db.execute(
-        "INSERT OR REPLACE INTO links (user_id, steam_id, guild_id) VALUES (?, ?, ?)",
-        (interaction.user.id, steam_id.id64, interaction.guild_id),
-    )
-    await db.commit()
 
     try:
         result = (await fetch_ranks([steam_id.id64])).get(steam_id.id64)
@@ -344,7 +377,10 @@ async def refresh_ranks() -> None:
             member = guild.get_member(user_id) or await guild.fetch_member(user_id)
             await apply_roles(member, ranks.get(steam_id, (None,))[0])
         except discord.NotFound:  # left the server
-            await db.execute("DELETE FROM links WHERE user_id = ?", (user_id,))
+            await db.execute(
+                "DELETE FROM links WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
             await db.commit()
         except Exception:
             log.exception("rank refresh failed for %s", user_id)
@@ -503,7 +539,8 @@ class PanelView(discord.ui.View):
         self, interaction: discord.Interaction, _: discord.ui.Button["PanelView"]
     ) -> None:
         linked = await db.execute_fetchall(
-            "SELECT steam_id FROM links WHERE user_id = ?", (interaction.user.id,)
+            "SELECT steam_id FROM links WHERE guild_id = ? AND user_id = ?",
+            (interaction.guild_id, interaction.user.id),
         )
         if linked:
             (steam_id,) = next(iter(linked))
@@ -555,7 +592,9 @@ async def verification(interaction: discord.Interaction) -> None:
     if config["unverified_role"]:
         linked = {
             user_id
-            for (user_id,) in await db.execute_fetchall("SELECT user_id FROM links")
+            for (user_id,) in await db.execute_fetchall(
+                "SELECT user_id FROM links WHERE guild_id = ?", (guild.id,)
+            )
         }
         unverified = await role_named(guild, config["unverified_role"])
         for member in guild.members:
@@ -576,7 +615,7 @@ async def verification(interaction: discord.Interaction) -> None:
 @tree.command(description="Remove a verified Steam link and the member's rank role")
 @app_commands.describe(
     member="The Discord member to unlink",
-    steam_id="Or: the SteamID64 to unlink, whoever holds it",
+    steam_id="Or: the SteamID64 to unlink, whoever in this server holds it",
 )
 @app_commands.default_permissions(manage_roles=True)
 @app_commands.guild_only()
@@ -590,13 +629,17 @@ async def unlink(
             embed=card("error", "Give either a member or a Steam ID"), ephemeral=True
         )
         return
+    assert interaction.guild is not None  # guild_only
+    guild_id = interaction.guild.id
     if member is not None:
         rows = await db.execute_fetchall(
-            "SELECT user_id, steam_id FROM links WHERE user_id = ?", (member.id,)
+            "SELECT user_id, steam_id FROM links WHERE guild_id = ? AND user_id = ?",
+            (guild_id, member.id),
         )
     elif steam_id is not None and (id64 := parse_profile(steam_id)[0]) is not None:
         rows = await db.execute_fetchall(
-            "SELECT user_id, steam_id FROM links WHERE steam_id = ?", (id64,)
+            "SELECT user_id, steam_id FROM links WHERE guild_id = ? AND steam_id = ?",
+            (guild_id, id64),
         )
     else:
         rows = []
@@ -606,10 +649,11 @@ async def unlink(
         )
         return
     user_id, linked_steam_id = next(iter(rows))
-    await db.execute("DELETE FROM links WHERE user_id = ?", (user_id,))
+    await db.execute(
+        "DELETE FROM links WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+    )
     await db.commit()
 
-    assert interaction.guild is not None  # guild_only
     holder = interaction.guild.get_member(user_id)
     if holder is None:
         try:
@@ -700,16 +744,7 @@ async def run() -> None:
         bot,
         steam_client,
     ):
-        await db.execute(
-            "CREATE TABLE IF NOT EXISTS links (user_id INTEGER PRIMARY KEY, steam_id INTEGER NOT NULL, guild_id INTEGER NOT NULL)"
-        )
-        await db.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS links_steam_id ON links (steam_id)"
-        )
-        await db.execute(
-            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-        )
-        await db.commit()
+        await init_db(db)
         await asyncio.gather(
             bot.start(os.environ["DISCORD_TOKEN"]),
             steam_client.login(

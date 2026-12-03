@@ -64,4 +64,41 @@ assert parse_profile("https://steamcommunity.com/profiles/103582791429521412") =
     None,
 )
 assert parse_profile("STEAMCOMMUNITY.COM/ID/Some_Name") == (None, "Some_Name")
+
+# database: per-server links, atomic one-account rule, migration from the old schema
+import asyncio
+
+import aiosqlite
+
+import straftat_rank_bot as bot
+
+
+async def db_checks() -> None:
+    async with aiosqlite.connect(":memory:") as conn:
+        await conn.execute(  # old schema: user_id alone is the key
+            "CREATE TABLE links (user_id INTEGER PRIMARY KEY, steam_id INTEGER NOT NULL, guild_id INTEGER NOT NULL)"
+        )
+        await conn.execute("CREATE UNIQUE INDEX links_steam_id ON links (steam_id)")
+        await conn.execute("INSERT INTO links VALUES (1, 100, 9)")
+        await bot.init_db(conn)
+        await bot.init_db(conn)  # idempotent
+        assert await conn.execute_fetchall(
+            "SELECT guild_id, user_id, steam_id FROM links"
+        ) == [(9, 1, 100)]
+        bot.db = conn
+        # two members claiming one Steam account at the same moment: exactly one wins
+        results = await asyncio.gather(
+            bot.save_link(9, 2, 200), bot.save_link(9, 3, 200)
+        )
+        assert sorted(results) == [False, True], results
+        assert await bot.save_link(9, 1, 101)  # re-verifying replaces your own link
+        assert not await bot.save_link(9, 1, 200)  # someone else's account
+        assert await bot.save_link(8, 4, 100)  # other server: independent
+        rows = await conn.execute_fetchall(
+            "SELECT guild_id, user_id, steam_id FROM links ORDER BY guild_id, user_id"
+        )
+        assert (9, 1, 101) in rows and (8, 4, 100) in rows and len(rows) == 3, rows
+
+
+asyncio.run(db_checks())
 print("ok")
