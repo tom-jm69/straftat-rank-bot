@@ -6,12 +6,11 @@ proves which Steam account is theirs, either
   page and paste that URL back; the bot reads the Steam account linked in Discord, or
 - fallback: they put a one-time code into their Steam profile name and click "Check".
 The bot then reads their entry on the game's Steam leaderboard (via a logged-in
-Steam account) and assigns the matching tier role. Verified links are saved to
-links.json and every member's tier role is refreshed hourly.
+Steam account) and assigns the matching tier role. Verified links are saved in
+SQLite (links.db) and every member's tier role is refreshed hourly.
 """
 
 import asyncio
-import json
 import logging
 import os
 import secrets
@@ -19,6 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import aiohttp
+import aiosqlite
 import discord
 import steam
 from discord import app_commands
@@ -49,15 +49,8 @@ bot = discord.Client(intents=discord.Intents.default())
 tree = app_commands.CommandTree(bot)
 pending: dict[int, tuple[steam.ID, str]] = {}  # discord user id -> (steam id, code); lost on restart, user just starts over
 config = {}
-LINKS_FILE = Path("links.json")
-links: dict[str, dict] = {}  # discord user id -> {"steam": id64, "guild": guild id}
+db: aiosqlite.Connection  # opened in run()
 log = logging.getLogger("straftat-rank-bot")
-
-
-def save_links() -> None:
-    tmp = LINKS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(links, indent=1))
-    tmp.replace(LINKS_FILE)  # atomic, so a crash mid-write can't lose every link
 
 
 async def resolve_steam_id(profile: str) -> steam.ID | None:
@@ -96,8 +89,11 @@ async def apply_roles(member: discord.Member, rank: int | None) -> discord.Role 
 
 async def grant_rank(interaction: discord.Interaction, steam_id: steam.ID, who: str, note: str = "") -> None:
     # ownership is proven at this point, so remember the link even if they're unranked: the refresh picks them up later
-    links[str(interaction.user.id)] = {"steam": steam_id.id64, "guild": interaction.guild_id}
-    save_links()
+    await db.execute(
+        "INSERT OR REPLACE INTO links (user_id, steam_id, guild_id) VALUES (?, ?, ?)",
+        (interaction.user.id, steam_id.id64, interaction.guild_id),
+    )
+    await db.commit()
 
     result = (await fetch_ranks([steam_id.id64])).get(steam_id.id64)
     if result is None:
@@ -120,20 +116,21 @@ async def grant_rank(interaction: discord.Interaction, steam_id: steam.ID, who: 
 
 @tasks.loop(hours=1)
 async def refresh_ranks() -> None:
+    links = await db.execute_fetchall("SELECT user_id, steam_id, guild_id FROM links")
     try:
-        ranks = await fetch_ranks([link["steam"] for link in links.values()])
+        ranks = await fetch_ranks([steam_id for _, steam_id, _ in links])
     except Exception:
         return log.exception("rank refresh: leaderboard fetch failed, retrying next hour")
-    for user_id, link in list(links.items()):
-        guild = bot.get_guild(link["guild"])
+    for user_id, steam_id, guild_id in links:
+        guild = bot.get_guild(guild_id)
         if guild is None:
             continue
         try:
-            member = guild.get_member(int(user_id)) or await guild.fetch_member(int(user_id))
-            await apply_roles(member, ranks.get(link["steam"], (None,))[0])
+            member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+            await apply_roles(member, ranks.get(steam_id, (None,))[0])
         except discord.NotFound:  # left the server
-            del links[user_id]
-            save_links()
+            await db.execute("DELETE FROM links WHERE user_id = ?", (user_id,))
+            await db.commit()
         except Exception:
             log.exception("rank refresh failed for %s", user_id)
 
@@ -300,10 +297,13 @@ async def run() -> None:
     config["leaderboard"] = os.environ.get("LEADERBOARD", "CompScore1v1")
     config["tiers"] = parse_tiers(os.environ["RANK_ROLES"])
     config["client_secret"] = os.environ.get("DISCORD_CLIENT_SECRET")  # unset -> only the Steam name code flow
-    if LINKS_FILE.exists():
-        links.update(json.loads(LINKS_FILE.read_text()))
     discord.utils.setup_logging()
-    async with bot, steam_client:
+    global db
+    async with aiosqlite.connect(os.environ.get("DATABASE", "links.db")) as db, bot, steam_client:
+        await db.execute(
+            "CREATE TABLE IF NOT EXISTS links (user_id INTEGER PRIMARY KEY, steam_id INTEGER NOT NULL, guild_id INTEGER NOT NULL)"
+        )
+        await db.commit()
         await asyncio.gather(
             bot.start(os.environ["DISCORD_TOKEN"]),
             # no shared secret -> steam.py asks for the Steam Guard code on stdin
