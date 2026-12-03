@@ -222,7 +222,7 @@ class PanelView(discord.ui.View):
 @app_commands.default_permissions(manage_roles=True)
 @app_commands.guild_only()
 async def verification(interaction: discord.Interaction) -> None:
-    lines = [f"Top **{limit}** → <@&{role}>" for limit, role in config["tiers"]]
+    lines = [f"{'**#1**' if limit == 1 else f'Top **{limit}**'} → <@&{role}>" for limit, role in config["tiers"]]
     embed = discord.Embed(
         title="STRAFTAT rank verification",
         description="Click the button to verify your rank and get your role.\n\n" + "\n".join(lines),
