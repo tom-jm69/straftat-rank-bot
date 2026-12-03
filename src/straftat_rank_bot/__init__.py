@@ -171,8 +171,15 @@ async def refresh_ranks() -> None:
 async def before_refresh() -> None:
     await bot.wait_until_ready()
     await steam_client.wait_until_ready()
-    # leaderboard lookups failed with InvalidParameter while not in-game; appear as playing STRAFTAT
-    await steam_client.change_presence(app=steam_client.get_app(STRAFTAT_APP_ID))
+    # leaderboard lookups failed with InvalidParameter; the account needs the (free) game
+    # in its library and to appear as playing it
+    app = steam_client.get_app(STRAFTAT_APP_ID)
+    try:
+        await app.add_free_licenses()
+        log.info("added STRAFTAT to the Steam account's library")
+    except (steam.WSException, ValueError):  # raised when nothing new was granted, e.g. already owned
+        pass
+    await steam_client.change_presence(app=app)
 
 
 async def steam_id_from_oauth(code: str) -> tuple[int, steam.ID | None]:
