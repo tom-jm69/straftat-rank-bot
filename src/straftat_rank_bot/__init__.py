@@ -34,16 +34,20 @@ DISCORD_API = "https://discord.com/api/v10"
 REDIRECT_URI = "http://localhost/"  # must also be added under OAuth2 -> Redirects in the Developer Portal
 
 
-def parse_tiers(spec: str) -> list[tuple[int, int]]:
-    """ "10:111,100:222" -> [(10, 111), (100, 222)]: top 10 gets role 111, top 100 role 222."""
-    return sorted(
-        (int(rank), int(role))
-        for rank, role in (part.split(":") for part in spec.split(","))
-    )
+DEFAULT_TIERS = (
+    "10:Top 10,50:R 50,100:R 100,250:R 250,500:R 500,1000:R 1k,5000:R 5k,"
+    "10000:R 10K,25000:R 25K,50000:R 50K,100000:R 100K,5000000:R 5000K"
+)
 
 
-def tier_for(rank: int, tiers: list[tuple[int, int]]) -> int | None:
-    return next((role for limit, role in tiers if rank <= limit), None)
+def parse_tiers(spec: str) -> list[tuple[int, str]]:
+    """ "10:Top 10,50:R 50" -> [(10, "Top 10"), (50, "R 50")]: rank <= 10 gets "Top 10", <= 50 "R 50"."""
+    pairs = (part.split(":", 1) for part in spec.split(","))
+    return sorted((int(rank), name.strip()) for rank, name in pairs)
+
+
+def tier_for(rank: int, tiers: list[tuple[int, str]]) -> str | None:
+    return next((name for limit, name in tiers if rank <= limit), None)
 
 
 def extract_code(pasted: str) -> str:
@@ -75,7 +79,11 @@ SteamWebSocket.send_proto = (
 )
 
 steam_client = steam.Client()
-bot = discord.Client(intents=discord.Intents.default())
+intents = discord.Intents.default()
+intents.members = (
+    True  # privileged: enable "Server Members Intent" in the Developer Portal
+)
+bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)
 pending: dict[int, tuple[steam.ID, str]] = (
     {}
@@ -84,7 +92,8 @@ pending: dict[int, tuple[steam.ID, str]] = (
 
 class Config(TypedDict):
     leaderboard: str
-    tiers: list[tuple[int, int]]  # (rank limit, role id), best rank first
+    tiers: list[tuple[int, str]]  # (rank limit, role name), best rank first
+    unverified_role: str | None  # role name for members without a verified account
     client_secret: str | None  # None -> only the Steam summary code flow
 
 
@@ -138,21 +147,48 @@ async def fetch_ranks(steam_ids: list[int]) -> dict[int, tuple[int, int]]:
     return ranks
 
 
-async def apply_roles(member: discord.Member, rank: int | None) -> discord.Role | None:
-    """Give the member the tier role for their rank and remove other tier roles; None rank -> remove all."""
+async def role_named(guild: discord.Guild, name: str) -> discord.Role:
+    """Roles are matched by name and created on first use."""
+    return discord.utils.get(guild.roles, name=name) or await guild.create_role(
+        name=name, reason="STRAFTAT rank role"
+    )
+
+
+async def apply_roles(
+    member: discord.Member, rank: int | None, verified: bool = True
+) -> discord.Role | None:
+    """Give the member the tier role for their rank and drop other tier roles (None rank -> none).
+    Unverified members get the "Not verified" role instead, verified ones lose it."""
     tiers = config["tiers"]
-    role_id = tier_for(rank, tiers) if rank else None
+    unverified = config["unverified_role"]
+    target = tier_for(rank, tiers) if rank else None
     stale = [
         r
         for r in member.roles
-        if r.id in {role for _, role in tiers} and r.id != role_id
+        if (r.name in {name for _, name in tiers} and r.name != target)
+        or (verified and r.name == unverified)
     ]
     if stale:
         await member.remove_roles(*stale, reason="STRAFTAT rank update")
-    role = member.guild.get_role(role_id) if role_id else None
-    if role and role not in member.roles:
-        await member.add_roles(role, reason=f"STRAFTAT rank #{rank}")
+    role = await role_named(member.guild, target) if target else None
+    missing = [role] if role else []
+    if not verified and unverified:
+        missing.append(await role_named(member.guild, unverified))
+    missing = [r for r in missing if r not in member.roles]
+    if missing:
+        await member.add_roles(*missing, reason=f"STRAFTAT rank #{rank}")
     return role
+
+
+@bot.event
+async def on_member_join(member: discord.Member) -> None:
+    if not config["unverified_role"] or member.bot:
+        return
+    linked = await db.execute_fetchall(
+        "SELECT 1 FROM links WHERE user_id = ?", (member.id,)
+    )
+    if not linked:  # linked members get their tier role back at the next refresh
+        await apply_roles(member, None, verified=False)
 
 
 async def grant_rank(
@@ -485,22 +521,41 @@ class PanelView(discord.ui.View):
 @app_commands.default_permissions(manage_roles=True)
 @app_commands.guild_only()
 async def verification(interaction: discord.Interaction) -> None:
+    if not isinstance(interaction.channel, discord.abc.Messageable):
+        await interaction.response.send_message(
+            "Can't post in this kind of channel, use a text channel.", ephemeral=True
+        )
+        return
+    assert interaction.guild is not None  # guild_only
+    guild = interaction.guild
+    await interaction.response.defer(ephemeral=True, thinking=True)
     lines = [
-        f"{'**#1**' if limit == 1 else f'Top **{limit}**'} → <@&{role}>"
-        for limit, role in config["tiers"]
+        f"Top **{limit:,}** → {(await role_named(guild, name)).mention}"
+        for limit, name in config["tiers"]
     ]
     embed = discord.Embed(
         title="STRAFTAT rank verification",
         description="Click the button to verify your rank and get your role.\n\n"
         + "\n".join(lines),
     )
-    if not isinstance(interaction.channel, discord.abc.Messageable):
-        await interaction.response.send_message(
-            "Can't post in this kind of channel, use a text channel.", ephemeral=True
-        )
-        return
     await interaction.channel.send(embed=embed, view=PanelView())
-    await interaction.response.send_message("Panel posted.", ephemeral=True)
+
+    # members who were here before the bot never got the "Not verified" role on join
+    tagged = 0
+    if config["unverified_role"]:
+        linked = {
+            user_id
+            for (user_id,) in await db.execute_fetchall("SELECT user_id FROM links")
+        }
+        unverified = await role_named(guild, config["unverified_role"])
+        for member in guild.members:
+            if member.bot or member.id in linked or unverified in member.roles:
+                continue
+            await member.add_roles(unverified, reason="STRAFTAT: not verified yet")
+            tagged += 1
+    await interaction.followup.send(
+        f"Panel posted. Gave {tagged} member(s) the unverified role.", ephemeral=True
+    )
 
 
 @tree.command(description="Remove a verified Steam link and the member's rank role")
@@ -548,7 +603,7 @@ async def unlink(
         except discord.NotFound:  # already left the server, nothing to remove
             pass
     if holder is not None:
-        await apply_roles(holder, None)
+        await apply_roles(holder, None, verified=False)
     await interaction.response.send_message(
         f"Unlinked <@{user_id}> from Steam account `{linked_steam_id}`"
         + (" and removed their rank role." if holder else "."),
@@ -575,7 +630,8 @@ async def run() -> None:
     global config
     config = Config(
         leaderboard=os.environ.get("LEADERBOARD", "CompScore1v1"),
-        tiers=parse_tiers(os.environ["RANK_ROLES"]),
+        tiers=parse_tiers(os.environ.get("RANK_ROLES") or DEFAULT_TIERS),
+        unverified_role=os.environ.get("UNVERIFIED_ROLE", "Not verified") or None,
         client_secret=os.environ.get("DISCORD_CLIENT_SECRET") or None,
     )
     # no shared secret -> steam.py asks for the Steam Guard code on stdin
