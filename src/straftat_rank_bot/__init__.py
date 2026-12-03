@@ -582,6 +582,8 @@ async def run() -> None:
     secret = os.environ.get("STEAM_SHARED_SECRET")
     shared_secret = {"shared_secret": secret} if secret else {}
     discord.utils.setup_logging()
+    # without a key steam.py scrapes one from the bot account's Steam web settings
+    steam_client.http.api_key = os.environ.get("STEAM_API_KEY") or None
     global db
     async with (
         aiosqlite.connect(os.environ.get("DATABASE", "links.db")) as db,
