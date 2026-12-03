@@ -3,3 +3,4 @@
 .env
 links.db
 __pycache__/
+links.db-*

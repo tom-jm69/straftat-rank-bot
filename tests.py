@@ -65,6 +65,19 @@ assert parse_profile("https://steamcommunity.com/profiles/103582791429521412") =
 )
 assert parse_profile("STEAMCOMMUNITY.COM/ID/Some_Name") == (None, "Some_Name")
 
+from straftat_rank_bot import throttled
+
+assert parse_profile("1_2") == (None, "1_2")  # not account 12: int() leniency is gone
+assert parse_profile("１２３") == (
+    None,
+    None,
+)  # full-width digits are not an ID or a name
+assert parse_profile("STEAM_0:0:228541371") == (76561198417348470, None)
+assert throttled(1, now=100.0) == 0
+assert throttled(1, now=105.0) == 5.0
+assert throttled(2, now=105.0) == 0  # per member
+assert throttled(1, now=110.0) == 0
+
 # database: per-server links, atomic one-account rule, migration from the old schema
 import asyncio
 

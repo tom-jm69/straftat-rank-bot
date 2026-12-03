@@ -16,6 +16,7 @@ import re
 import secrets
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from collections.abc import Coroutine
 from typing import Any, Literal, TypedDict, cast
@@ -85,9 +86,22 @@ intents.members = (
 )
 bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)
-pending: dict[int, tuple[steam.ID, str]] = (
-    {}
-)  # discord user id -> (steam id, code); lost on restart, user just starts over
+# discord user id -> (steam id, code, issued at); lost on restart, user just starts over
+pending: dict[int, tuple[steam.ID, str, float]] = {}
+CODE_TTL = 60 * 60  # long enough to wait out Steam's profile-edit rate limit
+COOLDOWN = 10  # seconds between Steam lookups per member
+last_lookup: dict[int, float] = {}
+
+
+def throttled(user_id: int, now: float | None = None) -> float:
+    """Seconds this member still has to wait before the next Steam lookup (0 = go).
+    Keeps one member from burning the bot's shared Steam and API-key quota."""
+    now = time.monotonic() if now is None else now
+    wait = last_lookup.get(user_id, -COOLDOWN) + COOLDOWN - now
+    if wait > 0:
+        return wait
+    last_lookup[user_id] = now
+    return 0
 
 
 class Config(TypedDict):
@@ -115,6 +129,7 @@ PROFILE_URL = re.compile(
     re.IGNORECASE,
 )
 VANITY_NAME = re.compile(r"[A-Za-z0-9_-]{2,32}")
+NUMERIC_ID = re.compile(r"[0-9]{1,20}|STEAM_[0-5]:[01]:[0-9]{1,10}|\[U:1:[0-9]{1,10}\]")
 
 
 def parse_profile(profile: str) -> tuple[int | None, str | None]:
@@ -132,12 +147,12 @@ def parse_profile(profile: str) -> tuple[int | None, str | None]:
             return (None, profile) if VANITY_NAME.fullmatch(profile) else (None, None)
     elif "/" in profile or "." in profile:  # some other URL or domain
         return None, None
-    try:
-        steam_id = steam.ID(profile)
-    except steam.InvalidID:
-        if profile.isdigit():  # a number that isn't a Steam ID, not a custom URL name
+    # only plain ASCII forms count as IDs: int() would also accept "1_2" or other digits
+    if NUMERIC_ID.fullmatch(profile):
+        try:
+            steam_id = steam.ID(profile)
+        except steam.InvalidID:
             return None, None
-    else:
         # a bare number must be the full SteamID64; steam.ID would also read "123" as account 123
         if profile.isdigit() and steam_id.id64 != int(profile):
             return None, None
@@ -160,7 +175,9 @@ async def resolve_steam_id(profile: str) -> steam.ID | None:
                 "https://api.steampowered.com/ISteamUser/ResolveVanityURL/v1/",
                 params={"key": key, "vanityurl": vanity},
             ) as r:
-                r.raise_for_status()
+                if r.status != 200:
+                    # not raise_for_status(): its message contains the URL with key=
+                    raise RuntimeError(f"ResolveVanityURL answered HTTP {r.status}")
                 result = (await r.json())["response"]
         return steam.ID(int(result["steamid"])) if result.get("success") == 1 else None
     # no key: steam.py scrapes the community page, which rate-limits (429) quickly
@@ -503,7 +520,20 @@ class CheckView(View):
                 ),
                 ephemeral=True,
             )
-        steam_id, code = pending[interaction.user.id]
+        steam_id, code, issued = pending[interaction.user.id]
+        if time.monotonic() - issued > CODE_TTL:
+            pending.pop(interaction.user.id, None)
+            return await interaction.followup.send(
+                embed=card(
+                    "error", "Code expired", "Click **Verify rank** to get a new one."
+                ),
+                ephemeral=True,
+            )
+        if wait := throttled(interaction.user.id):
+            return await interaction.followup.send(
+                embed=card("warn", "Slow down", f"Try again in {wait:.0f} seconds."),
+                ephemeral=True,
+            )
 
         summary = await asyncio.wait_for(fetch_summary(steam_id), STEAM_TIMEOUT)
         if summary is None:
@@ -546,6 +576,11 @@ class ProfileModal(Modal, title="Verify your STRAFTAT rank"):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
+        if wait := throttled(interaction.user.id):
+            return await interaction.followup.send(
+                embed=card("warn", "Slow down", f"Try again in {wait:.0f} seconds."),
+                ephemeral=True,
+            )
         steam_id = await asyncio.wait_for(
             resolve_steam_id(self.profile.value), STEAM_TIMEOUT
         )
@@ -562,11 +597,15 @@ class ProfileModal(Modal, title="Verify your STRAFTAT rank"):
         # same account as last time: keep the code, so retries don't need another
         # profile edit (Steam rate-limits summary changes)
         previous = pending.get(interaction.user.id)
-        if previous and previous[0] == steam_id:
-            code = previous[1]
+        if (
+            previous
+            and previous[0] == steam_id
+            and time.monotonic() - previous[2] <= CODE_TTL
+        ):
+            code, issued = previous[1], previous[2]
         else:
-            code = f"STR-{secrets.token_hex(3).upper()}"
-        pending[interaction.user.id] = (steam_id, code)
+            code, issued = f"STR-{secrets.token_hex(3).upper()}", time.monotonic()
+        pending[interaction.user.id] = (steam_id, code, issued)
         embed = card(
             "info",
             "Prove it's your Steam account",
@@ -576,7 +615,7 @@ class ProfileModal(Modal, title="Verify your STRAFTAT rank"):
             "**3.** Click **Check** below",
         )
         embed.set_footer(
-            text="Your profile must be public. The code is valid for 15 minutes."
+            text="Your profile must be public. The code is valid for 1 hour, this Check button for 15 minutes."
         )
         await interaction.followup.send(embed=embed, view=CheckView(), ephemeral=True)
 
