@@ -24,6 +24,8 @@ import discord
 import steam
 from discord import app_commands
 from discord.ext import tasks
+from steam.gateway import SteamWebSocket
+from steam.protobufs import leaderboards
 from steam.user import IndividualID
 
 STRAFTAT_APP_ID = 2386720
@@ -48,6 +50,28 @@ def extract_code(pasted: str) -> str:
     pasted = pasted.strip()
     return parse_qs(urlparse(pasted).query).get("code", [pasted])[0]
 
+
+_send_proto = SteamWebSocket.send_proto
+
+
+async def _send_proto_routed(self: SteamWebSocket, message: object, /) -> None:
+    # Steam answers leaderboard requests with InvalidParameter unless the header routes
+    # them to the game; SteamKit2 sets routing_appid, steam.py doesn't.
+    # shortcut: monkeypatches steam.py internals, drop once steam.py sets it itself
+    if isinstance(
+        message,
+        (
+            leaderboards.CMsgClientLbsFindOrCreateLb,
+            leaderboards.CMsgClientLbsGetLbEntries,
+        ),
+    ):
+        message.header.routing_app_id = message.app_id
+    await _send_proto(self, message)  # pyright: ignore[reportArgumentType]
+
+
+SteamWebSocket.send_proto = (
+    _send_proto_routed  # pyright: ignore[reportAttributeAccessIssue]
+)
 
 steam_client = steam.Client()
 bot = discord.Client(intents=discord.Intents.default())
