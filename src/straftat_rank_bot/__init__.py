@@ -159,6 +159,19 @@ async def grant_rank(
     interaction: discord.Interaction, steam_id: steam.ID, who: str, note: str = ""
 ) -> None:
     assert isinstance(interaction.user, discord.Member)  # panels only exist in servers
+    # one Steam account per Discord user and vice versa: re-verifying replaces your own link,
+    # but a Steam account someone else already verified can't be claimed again
+    taken = await db.execute_fetchall(
+        "SELECT 1 FROM links WHERE steam_id = ? AND user_id != ?",
+        (steam_id.id64, interaction.user.id),
+    )
+    if taken:
+        await interaction.followup.send(
+            "That Steam account is already verified by another Discord account. "
+            "Ask a moderator if that's wrong.",
+            ephemeral=True,
+        )
+        return
     # ownership is proven at this point, so remember the link even if they're unranked: the refresh picks them up later
     await db.execute(
         "INSERT OR REPLACE INTO links (user_id, steam_id, guild_id) VALUES (?, ?, ?)",
@@ -484,6 +497,9 @@ async def run() -> None:
     ):
         await db.execute(
             "CREATE TABLE IF NOT EXISTS links (user_id INTEGER PRIMARY KEY, steam_id INTEGER NOT NULL, guild_id INTEGER NOT NULL)"
+        )
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS links_steam_id ON links (steam_id)"
         )
         await db.commit()
         await asyncio.gather(
