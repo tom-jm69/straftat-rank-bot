@@ -6,10 +6,13 @@ proves which Steam account is theirs, either
   page and paste that URL back; the bot reads the Steam account linked in Discord, or
 - fallback: they put a one-time code into their Steam profile name and click "Check".
 The bot then reads their entry on the game's Steam leaderboard (via a logged-in
-Steam account) and assigns the matching tier role.
+Steam account) and assigns the matching tier role. Verified links are saved to
+links.json and every member's tier role is refreshed hourly.
 """
 
 import asyncio
+import json
+import logging
 import os
 import secrets
 from pathlib import Path
@@ -19,6 +22,7 @@ import aiohttp
 import discord
 import steam
 from discord import app_commands
+from discord.ext import tasks
 
 STRAFTAT_APP_ID = 2386720
 DISCORD_API = "https://discord.com/api/v10"
@@ -45,6 +49,15 @@ bot = discord.Client(intents=discord.Intents.default())
 tree = app_commands.CommandTree(bot)
 pending: dict[int, tuple[steam.ID, str]] = {}  # discord user id -> (steam id, code); lost on restart, user just starts over
 config = {}
+LINKS_FILE = Path("links.json")
+links: dict[str, dict] = {}  # discord user id -> {"steam": id64, "guild": guild id}
+log = logging.getLogger("straftat-rank-bot")
+
+
+def save_links() -> None:
+    tmp = LINKS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(links, indent=1))
+    tmp.replace(LINKS_FILE)  # atomic, so a crash mid-write can't lose every link
 
 
 async def resolve_steam_id(profile: str) -> steam.ID | None:
@@ -56,38 +69,79 @@ async def resolve_steam_id(profile: str) -> steam.ID | None:
     return await steam.ID.from_url(profile)
 
 
-async def fetch_rank(steam_id: steam.ID) -> tuple[int, int] | None:
-    """(global rank, score) on the configured leaderboard, or None if the player has no entry."""
+async def fetch_ranks(steam_ids: list[int]) -> dict[int, tuple[int, int]]:
+    """id64 -> (global rank, score) on the configured leaderboard; players without an entry are missing."""
     leaderboard = await steam_client.get_app(STRAFTAT_APP_ID).fetch_leaderboard(config["leaderboard"])
-    async for entry in leaderboard.entries(type=steam.LeaderboardDataRequest.Users, users=[steam_id]):
-        return entry.global_rank, entry.score
-    return None
+    ranks = {}
+    for i in range(0, len(steam_ids), 100):  # Steam returns at most 100 users per request
+        chunk = [steam.ID(id64) for id64 in steam_ids[i : i + 100]]
+        # limit: steam.py otherwise repeats the request once per 100 leaderboard entries
+        async for entry in leaderboard.entries(type=steam.LeaderboardDataRequest.Users, users=chunk, limit=len(chunk)):
+            ranks[entry.id64] = (entry.global_rank, entry.score)
+    return ranks
+
+
+async def apply_roles(member: discord.Member, rank: int | None) -> discord.Role | None:
+    """Give the member the tier role for their rank and remove other tier roles; None rank -> remove all."""
+    tiers = config["tiers"]
+    role_id = tier_for(rank, tiers) if rank else None
+    stale = [r for r in member.roles if r.id in {role for _, role in tiers} and r.id != role_id]
+    if stale:
+        await member.remove_roles(*stale, reason="STRAFTAT rank update")
+    role = member.guild.get_role(role_id) if role_id else None
+    if role and role not in member.roles:
+        await member.add_roles(role, reason=f"STRAFTAT rank #{rank}")
+    return role
 
 
 async def grant_rank(interaction: discord.Interaction, steam_id: steam.ID, who: str, note: str = "") -> None:
-    result = await fetch_rank(steam_id)
+    # ownership is proven at this point, so remember the link even if they're unranked: the refresh picks them up later
+    links[str(interaction.user.id)] = {"steam": steam_id.id64, "guild": interaction.guild_id}
+    save_links()
+
+    result = (await fetch_ranks([steam_id.id64])).get(steam_id.id64)
     if result is None:
+        await apply_roles(interaction.user, None)
         return await interaction.followup.send(
-            f"{who} has no entry on the `{config['leaderboard']}` leaderboard. Play a ranked match first.",
+            f"Linked {who}, but it has no entry on the `{config['leaderboard']}` leaderboard yet. "
+            "Play a ranked match; your role updates automatically within an hour." + note,
             ephemeral=True,
         )
     rank, score = result
-
-    tiers = config["tiers"]
-    member = interaction.user
-    role_id = tier_for(rank, tiers)
-    stale = [r for r in member.roles if r.id in {role for _, role in tiers} and r.id != role_id]
-    if stale:
-        await member.remove_roles(*stale, reason="STRAFTAT rank verification")
-    role = interaction.guild.get_role(role_id) if role_id else None
-    if role:
-        await member.add_roles(role, reason=f"STRAFTAT rank #{rank} (steam {steam_id.id64})")
+    role = await apply_roles(interaction.user, rank)
     await interaction.followup.send(
         f"Verified {who}! Rank **#{rank}** (score {score}). "
         + (f"You got {role.mention}." if role else "Not high enough for a rank role yet.")
+        + " Your role updates automatically every hour."
         + note,
         ephemeral=True,
     )
+
+
+@tasks.loop(hours=1)
+async def refresh_ranks() -> None:
+    try:
+        ranks = await fetch_ranks([link["steam"] for link in links.values()])
+    except Exception:
+        return log.exception("rank refresh: leaderboard fetch failed, retrying next hour")
+    for user_id, link in list(links.items()):
+        guild = bot.get_guild(link["guild"])
+        if guild is None:
+            continue
+        try:
+            member = guild.get_member(int(user_id)) or await guild.fetch_member(int(user_id))
+            await apply_roles(member, ranks.get(link["steam"], (None,))[0])
+        except discord.NotFound:  # left the server
+            del links[user_id]
+            save_links()
+        except Exception:
+            log.exception("rank refresh failed for %s", user_id)
+
+
+@refresh_ranks.before_loop
+async def before_refresh() -> None:
+    await bot.wait_until_ready()
+    await steam_client.wait_until_ready()
 
 
 async def steam_id_from_oauth(code: str) -> tuple[int, steam.ID | None]:
@@ -233,6 +287,7 @@ async def verification(interaction: discord.Interaction) -> None:
 
 async def setup_hook() -> None:
     bot.add_view(PanelView())
+    refresh_ranks.start()
     await tree.sync()
     if bot.user.avatar is None:  # only once: Discord rate-limits avatar changes
         await bot.user.edit(avatar=(Path(__file__).parents[2] / "avatar.png").read_bytes())
@@ -245,6 +300,9 @@ async def run() -> None:
     config["leaderboard"] = os.environ.get("LEADERBOARD", "CompScore1v1")
     config["tiers"] = parse_tiers(os.environ["RANK_ROLES"])
     config["client_secret"] = os.environ.get("DISCORD_CLIENT_SECRET")  # unset -> only the Steam name code flow
+    if LINKS_FILE.exists():
+        links.update(json.loads(LINKS_FILE.read_text()))
+    discord.utils.setup_logging()
     async with bot, steam_client:
         await asyncio.gather(
             bot.start(os.environ["DISCORD_TOKEN"]),

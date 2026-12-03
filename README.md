@@ -17,6 +17,8 @@ The bot logs into a Steam account with [steam.py](https://github.com/Gobot1234/s
      Steam profile name and click **Check**.
 3. The bot looks up their leaderboard rank and gives them the matching role from `RANK_ROLES`,
    removing any other tier role.
+4. Verified links are saved to `links.json` (gitignored). Every hour the bot re-reads all linked
+   players' ranks and updates their tier roles; members who left the server are dropped.
 
 ## Setup
 
