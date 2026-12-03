@@ -37,6 +37,10 @@ assert parse_profile("https://steamcommunity.com/id/some-name/?l=german") == (
 )
 assert parse_profile("STEAM_0:0:228541371") == (76561198417348470, None)
 assert parse_profile("[U:1:457082742]") == (76561198417348470, None)
+assert parse_profile("https://steamcommunity.com/profiles/[U:1:457082742]") == (
+    76561198417348470,
+    None,
+)
 assert parse_profile(" some_name ") == (None, "some_name")
 assert parse_profile("https://example.com/x") == (None, None)
 assert parse_profile("two words") == (None, None)

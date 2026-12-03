@@ -105,19 +105,18 @@ log = logging.getLogger("straftat-rank-bot")
 def parse_profile(profile: str) -> tuple[int | None, str | None]:
     """Member input -> (SteamID64, None) or (None, custom URL name); (None, None) if unusable.
 
-    Every numeric form converts locally. Only custom URL names (/id/<name>) need Steam
-    to look them up, since the name is freely chosen and has no relation to the ID.
+    Every numeric form (SteamID64, STEAM_0:x:y, [U:1:x], /profiles/<id> links) converts
+    locally. Only custom URL names (/id/<name>) need Steam to look them up.
     """
     profile = profile.strip().rstrip("/")
-    if profile.isdigit():
-        return int(profile), None
-    # STEAM_0:0:123 / [U:1:123] are just other spellings of the same number
-    if sid := steam.ID.from_id2(profile) or steam.ID.from_id3(profile):
-        return sid.id64, None
-    if m := re.search(r"steamcommunity\.com/profiles/(\d+)", profile):
-        return int(m[1]), None
     if m := re.search(r"steamcommunity\.com/id/([^/?#]+)", profile):
         return None, m[1]
+    if m := re.search(r"steamcommunity\.com/profiles/([^/?#]+)", profile):
+        profile = m[1]
+    try:
+        return steam.ID(profile).id64, None
+    except steam.InvalidID:
+        pass
     if re.fullmatch(r"[\w-]{2,32}", profile):  # bare custom URL name
         return None, profile
     return None, None
