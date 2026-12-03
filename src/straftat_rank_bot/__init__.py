@@ -13,6 +13,7 @@ SQLite (links.db) and every member's tier role is refreshed hourly.
 import asyncio
 import logging
 import os
+import re
 import secrets
 from pathlib import Path
 from typing import TypedDict, cast
@@ -101,13 +102,45 @@ db: aiosqlite.Connection  # opened in run()
 log = logging.getLogger("straftat-rank-bot")
 
 
-async def resolve_steam_id(profile: str) -> steam.ID | None:
-    profile = profile.strip()
+def parse_profile(profile: str) -> tuple[int | None, str | None]:
+    """Member input -> (SteamID64, None) or (None, custom URL name); (None, None) if unusable.
+
+    Every numeric form converts locally. Only custom URL names (/id/<name>) need Steam
+    to look them up, since the name is freely chosen and has no relation to the ID.
+    """
+    profile = profile.strip().rstrip("/")
     if profile.isdigit():
-        return steam.ID(int(profile))
-    if not profile.startswith("http"):
-        profile = f"https://steamcommunity.com/id/{profile}"
-    return await steam.ID.from_url(profile)
+        return int(profile), None
+    # STEAM_0:0:123 / [U:1:123] are just other spellings of the same number
+    if sid := steam.ID.from_id2(profile) or steam.ID.from_id3(profile):
+        return sid.id64, None
+    if m := re.search(r"steamcommunity\.com/profiles/(\d+)", profile):
+        return int(m[1]), None
+    if m := re.search(r"steamcommunity\.com/id/([^/?#]+)", profile):
+        return None, m[1]
+    if re.fullmatch(r"[\w-]{2,32}", profile):  # bare custom URL name
+        return None, profile
+    return None, None
+
+
+async def resolve_steam_id(profile: str) -> steam.ID | None:
+    id64, vanity = parse_profile(profile)
+    if id64 is not None:
+        return steam.ID(id64)
+    if vanity is None:
+        return None
+    if key := steam_client.http.api_key:
+        # Web API: much higher limits than steamcommunity.com pages
+        async with aiohttp.ClientSession() as http:
+            async with http.get(
+                "https://api.steampowered.com/ISteamUser/ResolveVanityURL/v1/",
+                params={"key": key, "vanityurl": vanity},
+            ) as r:
+                r.raise_for_status()
+                result = (await r.json())["response"]
+        return steam.ID(int(result["steamid"])) if result.get("success") == 1 else None
+    # no key: steam.py scrapes the community page, which rate-limits (429) quickly
+    return await steam.ID.from_url(f"https://steamcommunity.com/id/{vanity}")
 
 
 async def fetch_summary(steam_id: steam.ID) -> str | None:
@@ -433,7 +466,7 @@ class CheckView(discord.ui.View):
 
 class ProfileModal(discord.ui.Modal, title="Verify your STRAFTAT rank"):
     profile = discord.ui.TextInput(
-        label="Steam profile URL, custom ID or SteamID64", max_length=200
+        label="Steam profile URL, custom URL name or Steam ID", max_length=200
     )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
