@@ -439,12 +439,7 @@ class ReplaceView(discord.ui.View):
     async def yes(
         self, interaction: discord.Interaction, _: discord.ui.Button["ReplaceView"]
     ) -> None:
-        assert isinstance(
-            interaction.user, discord.Member
-        )  # panels only exist in servers
-        await db.execute("DELETE FROM links WHERE user_id = ?", (interaction.user.id,))
-        await db.commit()
-        await apply_roles(interaction.user, None)
+        # the old link stays until the new verification succeeds; grant_rank then replaces it
         await start_verification(interaction)
 
     @discord.ui.button(label="No", style=discord.ButtonStyle.secondary)
@@ -477,7 +472,8 @@ class PanelView(discord.ui.View):
             (steam_id,) = next(iter(linked))
             await interaction.response.send_message(
                 f"You're already verified with Steam account `{steam_id}`. "
-                "Are you sure you want to remove your verified account and verify a new one?",
+                "Are you sure you want to replace it with a new one? "
+                "Your current account stays verified until the new one succeeds.",
                 view=ReplaceView(),
                 ephemeral=True,
             )
