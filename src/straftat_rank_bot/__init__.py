@@ -415,6 +415,47 @@ class ProfileModal(discord.ui.Modal, title="Verify your STRAFTAT rank"):
         )
 
 
+async def start_verification(interaction: discord.Interaction) -> None:
+    if not config["client_secret"]:
+        await interaction.response.send_modal(ProfileModal())
+        return
+    await interaction.response.send_message(
+        "**1.** Click **Authorize** and allow access. Your browser then opens a `localhost` page that "
+        "fails to load, that's expected.\n"
+        "**2.** Copy the whole URL from the address bar, click **Paste link** and paste it.\n\n"
+        "No Steam account linked in Discord? Use **Steam profile code instead**.",
+        view=OAuthView(),
+        ephemeral=True,
+    )
+
+
+class ReplaceView(discord.ui.View):
+    """Asked when a member who is already verified clicks "Verify rank" again."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=300)
+
+    @discord.ui.button(label="Yes", style=discord.ButtonStyle.danger)
+    async def yes(
+        self, interaction: discord.Interaction, _: discord.ui.Button["ReplaceView"]
+    ) -> None:
+        assert isinstance(
+            interaction.user, discord.Member
+        )  # panels only exist in servers
+        await db.execute("DELETE FROM links WHERE user_id = ?", (interaction.user.id,))
+        await db.commit()
+        await apply_roles(interaction.user, None)
+        await start_verification(interaction)
+
+    @discord.ui.button(label="No", style=discord.ButtonStyle.secondary)
+    async def no(
+        self, interaction: discord.Interaction, _: discord.ui.Button["ReplaceView"]
+    ) -> None:
+        await interaction.response.edit_message(
+            content="Kept your verified account.", view=None
+        )
+
+
 class PanelView(discord.ui.View):
     """Persistent: the button keeps working after a restart thanks to the fixed custom_id."""
 
@@ -429,17 +470,19 @@ class PanelView(discord.ui.View):
     async def verify(
         self, interaction: discord.Interaction, _: discord.ui.Button["PanelView"]
     ) -> None:
-        if not config["client_secret"]:
-            await interaction.response.send_modal(ProfileModal())
-            return
-        await interaction.response.send_message(
-            "**1.** Click **Authorize** and allow access. Your browser then opens a `localhost` page that "
-            "fails to load, that's expected.\n"
-            "**2.** Copy the whole URL from the address bar, click **Paste link** and paste it.\n\n"
-            "No Steam account linked in Discord? Use **Steam profile code instead**.",
-            view=OAuthView(),
-            ephemeral=True,
+        linked = await db.execute_fetchall(
+            "SELECT steam_id FROM links WHERE user_id = ?", (interaction.user.id,)
         )
+        if linked:
+            (steam_id,) = next(iter(linked))
+            await interaction.response.send_message(
+                f"You're already verified with Steam account `{steam_id}`. "
+                "Are you sure you want to remove your verified account and verify a new one?",
+                view=ReplaceView(),
+                ephemeral=True,
+            )
+            return
+        await start_verification(interaction)
 
 
 @tree.command(description="Post the STRAFTAT rank verification panel in this channel")
