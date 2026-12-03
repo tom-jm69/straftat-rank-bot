@@ -493,7 +493,9 @@ class CheckView(discord.ui.View):
 
 class ProfileModal(discord.ui.Modal, title="Verify your STRAFTAT rank"):
     profile = discord.ui.TextInput(
-        label="Steam profile URL, custom URL name or Steam ID", max_length=200
+        label="Steam profile link or Steam ID",
+        placeholder="steamcommunity.com/id/yourname or 7656119…",
+        max_length=200,
     )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
