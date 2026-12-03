@@ -1,6 +1,5 @@
 from straftat_rank_bot import (
     DEFAULT_TIERS,
-    extract_code,
     parse_profile,
     parse_tiers,
     tier_for,
@@ -19,16 +18,6 @@ assert (
 )
 assert parse_tiers("5:a:b") == [(5, "a:b")]  # names may contain colons
 
-code = "Xy12abCD34efGH56ijKL78mnOP90qr"
-assert extract_code(f" http://localhost/?code={code} ") == code
-assert extract_code(f"http://localhost/?code={code}&state=x") == code
-assert extract_code(code) == code
-# anything that isn't a plain alphanumeric code is refused before it reaches Discord
-assert extract_code("http://localhost/?code=abc&grant_type=client_credentials") is None
-assert extract_code(f"http://localhost/?code={code}%26grant_type%3Dx") is None
-assert extract_code("abc123") is None
-assert extract_code("") is None
-assert extract_code("' OR 1=1 --") is None
 assert parse_profile("76561198417348470") == (76561198417348470, None)
 assert parse_profile("https://steamcommunity.com/profiles/76561198417348470/") == (
     76561198417348470,
