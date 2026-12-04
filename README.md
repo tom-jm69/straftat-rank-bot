@@ -31,16 +31,20 @@ uv run --env-file .env straftat-rank-bot
 - Enable **Server Members Intent** (Developer Portal → Bot), needed for the `Not verified` role.
 - Discord bot needs the **Manage Roles** permission, and its role must sit above the tier roles.
 - Use a separate Steam account for the bot. If it has Steam Guard and no `STEAM_SHARED_SECRET`,
-  type the code into the terminal at startup.
+  type the code into the terminal at the first start. The bot then saves Steam's refresh token
+  (valid ~200 days) in the database and restarts log in without a code. If the token gets revoked
+  (e.g. password change), clear it and restart:
+  `sqlite3 links.db "DELETE FROM meta WHERE key = 'steam_refresh_token'"`.
+- The database holds that Steam token: keep `links.db` / the `data` volume as private as `.env`.
 
 ### Docker
 
 ```sh
 docker compose up -d --build
-docker compose attach bot   # only without STEAM_SHARED_SECRET: type the Steam Guard code, then Ctrl+P Ctrl+Q
+docker compose attach bot   # first start without STEAM_SHARED_SECRET: type the Steam Guard code, then Ctrl+P Ctrl+Q
 docker compose logs -f
 ```
 
 The database lives in the `data` volume (`/data/links.db`).
 
-Self-check: `uv run python tests.py`
+Self-check: `uv run python tests.py`; type check: `uv run basedpyright`

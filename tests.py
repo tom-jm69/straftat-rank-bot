@@ -81,24 +81,35 @@ assert throttled(1, now=110.0) == 0
 # database: per-server links, atomic one-account rule, migration from the old schema
 import asyncio
 
-import aiosqlite
+import tempfile
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import straftat_rank_bot as bot
 
 
 async def db_checks() -> None:
-    async with aiosqlite.connect(":memory:") as conn:
-        await conn.execute(  # old schema: user_id alone is the key
-            "CREATE TABLE links (user_id INTEGER PRIMARY KEY, steam_id INTEGER NOT NULL, guild_id INTEGER NOT NULL)"
-        )
-        await conn.execute("CREATE UNIQUE INDEX links_steam_id ON links (steam_id)")
-        await conn.execute("INSERT INTO links VALUES (1, 100, 9)")
-        await bot.init_db(conn)
-        await bot.init_db(conn)  # idempotent
-        assert await conn.execute_fetchall(
-            "SELECT guild_id, user_id, steam_id FROM links"
-        ) == [(9, 1, 100)]
-        bot.db = conn
+    with tempfile.TemporaryDirectory() as tmp:  # a file: each connection to :memory: is a new database
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp}/links.db")
+        async with engine.begin() as conn:  # old schema: user_id alone is the key
+            await conn.exec_driver_sql(
+                "CREATE TABLE links (user_id INTEGER PRIMARY KEY, steam_id INTEGER NOT NULL, guild_id INTEGER NOT NULL)"
+            )
+            await conn.exec_driver_sql("CREATE UNIQUE INDEX links_steam_id ON links (steam_id)")
+            await conn.exec_driver_sql("INSERT INTO links VALUES (1, 100, 9)")
+        await bot.init_db(engine)
+        await bot.init_db(engine)  # idempotent
+        bot.Session = async_sessionmaker(engine, expire_on_commit=False)
+
+        async def rows() -> list[tuple[int, int, int]]:
+            async with bot.Session() as session:
+                result = await session.execute(
+                    select(bot.Link.guild_id, bot.Link.user_id, bot.Link.steam_id)
+                )
+                return sorted((g, u, s) for g, u, s in result)
+
+        assert await rows() == [(9, 1, 100)]
         # two members claiming one Steam account at the same moment: exactly one wins
         results = await asyncio.gather(
             bot.save_link(9, 2, 200), bot.save_link(9, 3, 200)
@@ -107,10 +118,26 @@ async def db_checks() -> None:
         assert await bot.save_link(9, 1, 101)  # re-verifying replaces your own link
         assert not await bot.save_link(9, 1, 200)  # someone else's account
         assert await bot.save_link(8, 4, 100)  # other server: independent
-        rows = await conn.execute_fetchall(
-            "SELECT guild_id, user_id, steam_id FROM links ORDER BY guild_id, user_id"
-        )
-        assert (9, 1, 101) in rows and (8, 4, 100) in rows and len(rows) == 3, rows
+        current = await rows()
+        assert (9, 1, 101) in current and (8, 4, 100) in current and len(current) == 3, current
+        assert await bot.linked_steam_id(9, 1) == 101
+        await bot.delete_link(9, 1)
+        assert await bot.linked_steam_id(9, 1) is None
+
+        # Steam refresh token: reused until a day before it expires
+        import base64, json
+
+        def jwt(exp: int) -> str:
+            body = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode()
+            return f"x.{body.rstrip('=')}.y"
+
+        assert await bot.saved_refresh_token(now=0) is None
+        await bot.remember(bot.TOKEN_KEY, jwt(200_000))
+        assert await bot.saved_refresh_token(now=0) == jwt(200_000)
+        assert await bot.saved_refresh_token(now=150_000) is None  # expires within a day
+        await bot.remember(bot.TOKEN_KEY, "garbage")
+        assert await bot.saved_refresh_token(now=0) is None
+        await engine.dispose()
 
 
 asyncio.run(db_checks())
